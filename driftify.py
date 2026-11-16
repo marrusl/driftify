@@ -649,7 +649,8 @@ class Driftify:
         self.inspectah_output = inspectah_output
         self.stamp = StampFile()
         self.os_id, self.os_major = detect_os()
-        self._t0 = None
+        # run() resets this; set here so a summary printed before run() works.
+        self._t0 = time.monotonic()
         self._step = 0
         self._total = sum(
             1 for s in SECTIONS
@@ -4189,15 +4190,26 @@ domain=INTERNAL
         _info(f"             scp {hostname}:{parent_path / tarball_name} .")
         _info(f"             inspectah refine {tarball_name}")
 
+    def _print_summary_banner(self, outcome: str = "complete", icon: str = _I.CHECK) -> None:
+        """Print the closing banner with the profile and the elapsed time."""
+        elapsed = time.monotonic() - self._t0
+        m, s = divmod(int(elapsed), 60)
+        _banner(f"{icon}  driftify {outcome} "
+                f"({self.profile} profile, {m}m {s:02d}s)")
+
+    def _print_stamp_and_hint(self) -> None:
+        """Print the stamp path and, unless --run-inspectah, how to run inspectah."""
+        print()
+        _info(f"{_I.STAMP}  Stamp file: {STAMP_PATH}")
+        if not self.run_inspectah:
+            _info(f"{_I.ROCKET}  Run inspectah: sudo ./driftify.py --run-inspectah")
+            _info(f"             or: sudo inspectah scan")
+
     def _print_summary(self) -> None:
         if self.is_role:
             self._print_role_summary()
             return
-        elapsed = time.monotonic() - self._t0
-        m, s = divmod(int(elapsed), 60)
-
-        _banner(f"{_I.CHECK}  driftify complete "
-                f"({self.profile} profile, {m}m {s:02d}s)")
+        self._print_summary_banner()
 
         # ── RPM ──────────────────────────────────────────────────────────────
         if "rpm" not in self.skip:
@@ -4395,11 +4407,7 @@ domain=INTERNAL
                   f"the early drop-in {SSHD_DRIFTIFY_DROPIN}.")
             _warn("         sshd enforces it from its next restart or reboot.")
 
-        print()
-        _info(f"{_I.STAMP}  Stamp file: {STAMP_PATH}")
-        if not self.run_inspectah:
-            _info(f"{_I.ROCKET}  Run inspectah: sudo ./driftify.py --run-inspectah")
-            _info(f"             or: sudo inspectah scan")
+        self._print_stamp_and_hint()
 
     # ── Role profiles ─────────────────────────────────────────────────────
 
@@ -4460,6 +4468,7 @@ domain=INTERNAL
             self._role_record(section, "skipped", text)
             return False
         self._role_abort(f"{text}: proof failed")
+        return False
 
     def _role_prereq(self, section: str, item: str, check, reason: str) -> bool:
         """True when *item*'s prerequisite holds; otherwise record *item* skipped.
@@ -4519,14 +4528,10 @@ domain=INTERNAL
 
     def _print_role_summary(self, stopped: bool = False) -> None:
         """Print the role's banner, recorded outcomes (plan in a dry run), stamp and hint."""
-        elapsed = time.monotonic() - self._t0
-        m, s = divmod(int(elapsed), 60)
         if stopped:
-            _banner(f"{_I.ERROR}  driftify stopped "
-                    f"({self.profile} profile, {m}m {s:02d}s)")
+            self._print_summary_banner("stopped", _I.ERROR)
         else:
-            _banner(f"{_I.CHECK}  driftify complete "
-                    f"({self.profile} profile, {m}m {s:02d}s)")
+            self._print_summary_banner()
 
         if self.dry_run:
             _info("Dry run: nothing was planted")
@@ -4548,11 +4553,7 @@ domain=INTERNAL
             _warn(f"WARNING: PermitRootLogin no was written to {WEBAPP_SSHD_HARDENING}.")
             _warn("         sshd enforces it from its next restart or reboot.")
 
-        print()
-        _info(f"{_I.STAMP}  Stamp file: {STAMP_PATH}")
-        if not self.run_inspectah:
-            _info(f"{_I.ROCKET}  Run inspectah: sudo ./driftify.py --run-inspectah")
-            _info(f"             or: sudo inspectah scan")
+        self._print_stamp_and_hint()
 
     # Role steps.  The first docstring line of each is its plan line.
 

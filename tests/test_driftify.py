@@ -3138,9 +3138,8 @@ class TestWebappRole(DriftifyTestCase):
         self.assertIn(f"Stamp file: {driftify.STAMP_PATH}", out)
 
     def test_real_summary_prints_recorded_outcomes(self):
-        hardening = "/etc/ssh/sshd_config.d/00-hardening.conf"
+        hardening = driftify.WEBAPP_SSHD_HARDENING
         d = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
-        d._t0 = driftify.time.monotonic()
         d._role_record("rpm", "planted", "package nginx")
         d._role_record("rpm", "skipped", "package htop")
         code, out, _err = self._run(d._print_role_summary)
@@ -3152,6 +3151,11 @@ class TestWebappRole(DriftifyTestCase):
         self.assertNotIn("packages requested", out)
         self.assertNotIn("Dry run", out)
 
+        d._role_record("config", "skipped", hardening)
+        code, out, _err = self._run(d._print_role_summary)
+        self.assertIn(f"skipped: {hardening}", out)
+        self.assertNotIn("PermitRootLogin", out)
+
         d._role_record("config", "planted", hardening)
         code, out, _err = self._run(lambda: d._print_role_summary(stopped=True))
         self.assertIn("driftify stopped (webapp profile, ", out)
@@ -3160,7 +3164,6 @@ class TestWebappRole(DriftifyTestCase):
 
     def test_role_helpers(self):
         d = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
-        d._t0 = driftify.time.monotonic()
         self.assertTrue(d._role_prove("kernel", "tuned", lambda: True))
         self.assertFalse(d._role_prove("kernel", "sysctl", lambda: False, on_fail="skip"))
         self.assertFalse(d._role_prereq("config", "app.env group", lambda: False,
@@ -3171,10 +3174,13 @@ class TestWebappRole(DriftifyTestCase):
             ("kernel", "skipped", "sysctl"),
             ("config", "skipped", "app.env group: myapp account absent (users skipped)"),
         ])
-        code, _out, err = self._run(
+        code, out, err = self._run(
             lambda: d._role_prove("users", "myapp account", lambda: False))
         self.assertEqual(code, 1)
         self.assertIn("myapp account: proof failed", err)
+        self.assertIn("driftify stopped (webapp profile, ", out)
+        self.assertIn("planted: tuned", out)
+        self.assertIn("skipped: sysctl", out)
 
         dry = driftify.Driftify("webapp", dry_run=True, skip_sections=[])
         self.assertTrue(dry._role_prove("users", "x", lambda: self.fail("check called")))
@@ -3183,6 +3189,32 @@ class TestWebappRole(DriftifyTestCase):
 
         self.assertEqual(d._probe(["driftify-no-such-command"]), (127, ""))
         self.assertFalse(d._path_exists("/driftify/no/such/path"))
+
+    def test_role_cmd_aborts_on_a_failed_command(self):
+        d = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
+        argv = ["chgrp", "myapp", "/etc/myapp/app.env"]
+        d.run_cmd = unittest.mock.Mock(return_value=subprocess.CompletedProcess(argv, 0))
+        self.assertTrue(d._role_cmd("config", "app.env group", argv))
+        d.run_cmd.assert_called_once_with(argv, check=False)
+        self.assertEqual(d._role_log, [("config", "planted", "app.env group")])
+
+        d.run_cmd = unittest.mock.Mock(return_value=subprocess.CompletedProcess(argv, 1))
+        code, out, err = self._run(lambda: d._role_cmd("config", "app.env mode", argv))
+        self.assertEqual(code, 1)
+        self.assertIn("app.env mode: proof failed", err)
+        self.assertIn("driftify stopped (webapp profile, ", out)
+        self.assertIn("planted: app.env group", out)
+
+    def test_role_write_forwards_mode_and_proves_the_file(self):
+        d = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
+        d._write_managed_text = unittest.mock.Mock()
+        checked = []
+        d._path_exists = lambda path: checked.append(path) or True
+        d._role_write("config", "app.env", "/etc/myapp/app.env", "KEY=1\n", mode=0o640)
+        d._write_managed_text.assert_called_once_with(
+            "/etc/myapp/app.env", "KEY=1\n", mode=0o640)
+        self.assertEqual(checked, ["/etc/myapp/app.env"])
+        self.assertEqual(d._role_log, [("config", "planted", "app.env")])
 
     def test_stamp_role_rerun_accepted(self):
         driftify.STAMP_PATH.write_text(json.dumps({
