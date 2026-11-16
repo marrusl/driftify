@@ -2782,3 +2782,60 @@ class TestUnitStates(RedirectedFixtureTestCase):
             self.assertIn(pkg, sink)
         self.assertNotIn("libvirt-daemon-driver-qemu", sink)
         self.assertNotIn("podman-docker", sink)
+
+
+class TestDnfFlags(DriftifyTestCase):
+    FEDORA_DNF_VERSION = "dnf5 version 5.4.8.0\n"
+    RHEL10_DNF_VERSION = "4.20.0\n"
+
+    def _drifter_recording_cmds(self, dry_run=False):
+        d = driftify.Driftify("minimal", dry_run=dry_run, skip_sections=[])
+        rec = []
+
+        def run_cmd(cmd, check=True, capture=False):
+            rec.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        d.run_cmd = run_cmd
+        return d, rec
+
+    def test_try_install_dnf4_flags(self):
+        d, rec = self._drifter_recording_cmds()
+        d._dnf_is_v5 = lambda: False
+        d._try_install(["nginx", "htop"])
+        self.assertEqual(rec[0], ["dnf", "install", "-y", "--skip-broken", "nginx", "htop"])
+
+    def test_try_install_dnf5_flags(self):
+        d, rec = self._drifter_recording_cmds()
+        d._dnf_is_v5 = lambda: True
+        d._try_install(["nginx", "htop"])
+        self.assertEqual(rec[0], ["dnf", "install", "-y", "--skip-broken",
+                                  "--skip-unavailable", "nginx", "htop"])
+
+    def test_dnf_is_v5_false_when_dnf_missing(self):
+        d, _ = self._drifter_recording_cmds()
+        with unittest.mock.patch.object(driftify.subprocess, "run",
+                                        side_effect=FileNotFoundError("dnf")):
+            self.assertFalse(d._dnf_is_v5())
+
+    def test_dnf_is_v5_not_called_in_dry_run(self):
+        d, rec = self._drifter_recording_cmds(dry_run=True)
+        mock = unittest.mock.Mock(return_value=True)
+        d._dnf_is_v5 = mock
+        d._try_install(["nginx", "htop"])
+        mock.assert_not_called()
+        self.assertEqual(rec, [])
+
+    def test_dnf_is_v5_reads_version_output(self):
+        for stdout, expected in ((self.FEDORA_DNF_VERSION, True),
+                                 (self.RHEL10_DNF_VERSION, False)):
+            with self.subTest(stdout=stdout):
+                d, _ = self._drifter_recording_cmds()
+                result = subprocess.CompletedProcess(["dnf", "--version"], 0,
+                                                     stdout=stdout, stderr="")
+                with unittest.mock.patch.object(driftify.subprocess, "run",
+                                                return_value=result) as run:
+                    self.assertIs(d._dnf_is_v5(), expected)
+                    self.assertIs(d._dnf_is_v5(), expected)
+                run.assert_called_once_with(["dnf", "--version"], capture_output=True,
+                                            text=True, check=False)

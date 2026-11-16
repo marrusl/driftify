@@ -609,6 +609,7 @@ class Driftify:
         # (status, text) per unit-state case: "planted" or "skipped".
         # The summary reports these as outcomes, not as the profile's plan.
         self._unit_cases = []
+        self._dnf_v5 = None  # cached by _dnf_is_v5()
 
     # ── helpers ───────────────────────────────────────────────────────────
 
@@ -1216,15 +1217,35 @@ class Driftify:
     def is_el8(self) -> bool:
         return self.os_id in ("rhel", "centos") and self.os_major == 8
 
+    # First line of `dnf --version`: "dnf5 version 5.4.8.0" on Fedora 45,
+    # a bare "4.20.0" on RHEL 10 and "4.14.0" on RHEL 9.
+    _DNF5_VERSION_PREFIX = "dnf5"
+
+    def _dnf_is_v5(self) -> bool:
+        """True when the host's dnf is dnf5, read once from `dnf --version`."""
+        if self._dnf_v5 is None:
+            try:
+                result = subprocess.run(["dnf", "--version"], capture_output=True,
+                                        text=True, check=False)
+            except FileNotFoundError:
+                self._dnf_v5 = False
+            else:
+                lines = result.stdout.splitlines()
+                self._dnf_v5 = bool(lines) and lines[0].startswith(self._DNF5_VERSION_PREFIX)
+        return self._dnf_v5
+
     def _try_install(self, packages: list, label: str = "") -> bool:
         """Install packages if available, skip gracefully if not."""
         if self.dry_run:
             _dry(f"dnf install -y {' '.join(packages)}")
             return True
-        # --skip-broken works on both dnf4 and dnf5;
-        # --skip-unavailable was dnf4-only and removed in dnf5 (EL10+).
+        # dnf 4 (RHEL 8, 9, 10) skips unmatched names under --skip-broken;
+        # dnf5 (Fedora 41 and later) needs --skip-unavailable as well.
+        flags = ["--skip-broken"]
+        if self._dnf_is_v5():
+            flags.append("--skip-unavailable")
         result = self.run_cmd(
-            ["dnf", "install", "-y", "--skip-broken"] + packages,
+            ["dnf", "install", "-y"] + flags + packages,
             check=False,
         )
         if result is not None and result.returncode != 0:
