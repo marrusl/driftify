@@ -3007,3 +3007,207 @@ class TestStampRunStart(DriftifyTestCase):
                 self._write(path, stamp)
                 self.assertEqual(driftify.read_existing_stamp(),
                                  (path, "ladder", "standard"))
+
+
+class TestWebappRole(DriftifyTestCase):
+    """The webapp role: selection, ladder guard, runner, plan and summary."""
+
+    PLAN_LINES = [
+        "Enable EPEL (RHEL), install nginx, PostgreSQL client, certbot and admin tools",
+        "Create the myapp service account from a sysusers.d file and a deploy login "
+        "user with sudo rights for app restarts",
+        "Configure nginx with TLS in front of the app, app settings, sshd hardening, "
+        "chrony, journald, logrotate and limits",
+        "Open http and https in firewalld and add backend hosts to /etc/hosts",
+        "Create the static file tree under /srv/www/myapp",
+        "Deploy the app under /opt/myapp with a gunicorn venv",
+        "Tune network sysctls for a busy web server and select the "
+        "throughput-performance tuned profile",
+        "Let nginx reach the app (httpd_can_network_connect) and label the "
+        "static tree httpd_sys_content_t",
+        "Add nightly session cleanup and a weekly database maintenance job in /etc/cron.d",
+        "Enable and start nginx, the myapp gunicorn service and the certbot renewal timer",
+    ]
+    TARGETS = (("rhel", 9), ("rhel", 10), ("fedora", 43))
+
+    def _run(self, fn):
+        """Call fn() and return (exit code or None, stdout, stderr)."""
+        self._suppress.__exit__(None, None, None)
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        try:
+            with redirect_stdout(out), unittest.mock.patch.object(driftify.sys, "stderr", err):
+                try:
+                    fn()
+                except SystemExit as exc:
+                    code = exc.code
+        finally:
+            self._suppress.__enter__()
+        return code, out.getvalue(), err.getvalue()
+
+    def _forbid_ladder(self):
+        """Patch every drift_* method on Driftify to fail the test if called."""
+        for name in dir(driftify.Driftify):
+            if name.startswith("drift_"):
+                patcher = unittest.mock.patch.object(
+                    driftify.Driftify, name,
+                    lambda _self, _name=name: self.fail(f"{_name} called under a role"))
+                patcher.start()
+                self.addCleanup(patcher.stop)
+
+    def _rpm_line(self, suffix):
+        return f"{self.PLAN_LINES[0]} ({suffix})"
+
+    def test_selection(self):
+        parser = driftify.build_parser()
+        self.assertEqual(parser.parse_args(["--profile", "webapp"]).profile, "webapp")
+        self.assertEqual(parser.parse_args([]).profile, "standard")
+        self.assertTrue(set(driftify.ROLES).isdisjoint(driftify.PROFILES))
+
+    def test_needs_profile_raises_under_role(self):
+        d = driftify.Driftify("webapp", dry_run=True, skip_sections=[])
+        for level in driftify.PROFILES:
+            with self.subTest(level=level):
+                with self.assertRaises(RuntimeError):
+                    d.needs_profile(level)
+
+    def test_dry_run_completes(self):
+        self._forbid_ladder()
+        for target in self.TARGETS:
+            with self.subTest(os=target):
+                driftify.detect_os = lambda target=target: target
+                with unittest.mock.patch.object(driftify.Driftify, "_probe",
+                                                create=True) as probe:
+                    d = driftify.Driftify("webapp", dry_run=True, skip_sections=[], yes=True)
+                    code, _out, err = self._run(d.run)
+                self.assertIsNone(code, err)
+                probe.assert_not_called()
+
+    def test_skipped_section_prints_the_ladder_skip_line(self):
+        self._forbid_ladder()
+        driftify.detect_os = lambda: ("rhel", 9)
+        d = driftify.Driftify("webapp", dry_run=True, skip_sections=["selinux"], yes=True)
+        code, out, err = self._run(d.run)
+        self.assertIsNone(code, err)
+        self.assertIn("Skipping SELinux section (--skip-selinux)", out)
+        self.assertEqual(d._step, 9)
+
+    def test_plan_lines(self):
+        driftify.detect_os = lambda: ("rhel", 9)
+        d = driftify.Driftify("webapp", dry_run=True,
+                              skip_sections=["containers", "secrets"])
+        self.assertEqual(d._total, 10)
+        self.assertEqual(d._role_plan_lines(),
+                         [self._rpm_line("EPEL + 16 packages")] + self.PLAN_LINES[1:])
+        self.assertEqual(d._role_plan_lines()[0],
+                         "Enable EPEL (RHEL), install nginx, PostgreSQL client, certbot "
+                         "and admin tools (EPEL + 16 packages)")
+        self.assertEqual(d._run_description(), d._role_plan_lines())
+
+        d = driftify.Driftify("webapp", dry_run=True, skip_sections=["selinux"])
+        self.assertEqual(d._total, 9)
+        lines = d._role_plan_lines()
+        self.assertEqual(len(lines), 9)
+        self.assertNotIn(self.PLAN_LINES[7], lines)
+
+        driftify.detect_os = lambda: ("fedora", 43)
+        d = driftify.Driftify("webapp", dry_run=True, skip_sections=[])
+        self.assertEqual(d._role_plan_lines()[0], self._rpm_line("16 packages"))
+
+    def test_package_counts(self):
+        for target, counts in ((("rhel", 9), (13, 3, 16)), (("rhel", 10), (13, 3, 16)),
+                               (("fedora", 43), (16, 0, 16))):
+            with self.subTest(os=target):
+                driftify.detect_os = lambda target=target: target
+                d = driftify.Driftify("webapp", dry_run=True, skip_sections=[])
+                self.assertEqual(d._role_package_counts(), counts)
+
+    def test_dry_run_summary(self):
+        self._forbid_ladder()
+        driftify.detect_os = lambda: ("rhel", 9)
+        d = driftify.Driftify("webapp", dry_run=True, skip_sections=[], yes=True)
+        code, out, err = self._run(d.run)
+        self.assertIsNone(code, err)
+        self.assertIn("driftify complete (webapp profile, ", out)
+        self.assertIn("Dry run: nothing was planted", out)
+        for line in [self._rpm_line("EPEL + 16 packages")] + self.PLAN_LINES[1:]:
+            self.assertIn(line, out)
+        self.assertNotIn("packages requested", out)
+        self.assertNotIn("ghost package", out)
+        self.assertNotIn("PermitRootLogin", out)
+        self.assertIn(f"Stamp file: {driftify.STAMP_PATH}", out)
+
+    def test_real_summary_prints_recorded_outcomes(self):
+        hardening = "/etc/ssh/sshd_config.d/00-hardening.conf"
+        d = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
+        d._t0 = driftify.time.monotonic()
+        d._role_record("rpm", "planted", "package nginx")
+        d._role_record("rpm", "skipped", "package htop")
+        code, out, _err = self._run(d._print_role_summary)
+        self.assertIsNone(code)
+        self.assertIn("driftify complete (webapp profile, ", out)
+        self.assertIn("planted: package nginx", out)
+        self.assertIn("skipped: package htop", out)
+        self.assertNotIn("PermitRootLogin", out)
+        self.assertNotIn("packages requested", out)
+        self.assertNotIn("Dry run", out)
+
+        d._role_record("config", "planted", hardening)
+        code, out, _err = self._run(lambda: d._print_role_summary(stopped=True))
+        self.assertIn("driftify stopped (webapp profile, ", out)
+        self.assertIn(f"WARNING: PermitRootLogin no was written to {hardening}.", out)
+        self.assertIn("sshd enforces it from its next restart or reboot.", out)
+
+    def test_role_helpers(self):
+        d = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
+        d._t0 = driftify.time.monotonic()
+        self.assertTrue(d._role_prove("kernel", "tuned", lambda: True))
+        self.assertFalse(d._role_prove("kernel", "sysctl", lambda: False, on_fail="skip"))
+        self.assertFalse(d._role_prereq("config", "app.env group", lambda: False,
+                                        "myapp account absent (users skipped)"))
+        self.assertTrue(d._role_prereq("config", "nginx", lambda: True, "unused"))
+        self.assertEqual(d._role_log, [
+            ("kernel", "planted", "tuned"),
+            ("kernel", "skipped", "sysctl"),
+            ("config", "skipped", "app.env group: myapp account absent (users skipped)"),
+        ])
+        code, _out, err = self._run(
+            lambda: d._role_prove("users", "myapp account", lambda: False))
+        self.assertEqual(code, 1)
+        self.assertIn("myapp account: proof failed", err)
+
+        dry = driftify.Driftify("webapp", dry_run=True, skip_sections=[])
+        self.assertTrue(dry._role_prove("users", "x", lambda: self.fail("check called")))
+        self.assertTrue(dry._role_prereq("users", "x", lambda: self.fail("check called"), "r"))
+        self.assertEqual(dry._role_log, [])
+
+        self.assertEqual(d._probe(["driftify-no-such-command"]), (127, ""))
+        self.assertFalse(d._path_exists("/driftify/no/such/path"))
+
+    def test_stamp_role_rerun_accepted(self):
+        driftify.STAMP_PATH.write_text(json.dumps({
+            "started": "2026-01-01T00:00:00+00:00", "finished": None,
+            "profile": "webapp", "os_id": "centos", "os_major": 9, "kind": "role"}))
+        self._forbid_ladder()
+        d = driftify.Driftify("webapp", dry_run=False, skip_sections=[], yes=True)
+        code, out, err = self._run(d.run)
+        self.assertIsNone(code, err)
+        self.assertIn(f"Existing stamp file at {driftify.STAMP_PATH} will be overwritten", out)
+        loaded = json.loads(driftify.STAMP_PATH.read_text())
+        self.assertEqual((loaded["profile"], loaded["kind"]), ("webapp", "role"))
+        self.assertIsNotNone(loaded["finished"])
+
+    def test_el8_refusal(self):
+        argv = ["driftify.py", "--profile", "webapp", "--dry-run"]
+        driftify.detect_os = lambda: ("rhel", 8)
+        with unittest.mock.patch.object(driftify.sys, "argv", argv):
+            code, _out, err = self._run(driftify.main)
+        self.assertEqual(code, 1)
+        self.assertIn("webapp supports RHEL 9, RHEL 10, CentOS Stream 9 and 10, and Fedora",
+                      err)
+
+        driftify.detect_os = lambda: ("rhel", 9)
+        with unittest.mock.patch.object(driftify.sys, "argv", argv), \
+                unittest.mock.patch.object(driftify.Driftify, "_run_role", create=True):
+            code, _out, err = self._run(driftify.main)
+        self.assertIsNone(code, err)

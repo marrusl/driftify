@@ -60,6 +60,25 @@ EPEL_PACKAGES = {
     "kitchen-sink": ["fzf", "ripgrep", "hyperfine"],
 }
 
+WEBAPP_PACKAGES = {
+    "base": ["nginx", "postgresql", "policycoreutils-python-utils",
+             "openssl", "logrotate", "rsync", "vim-enhanced", "tmux",
+             "jq", "bash-completion", "tar", "git", "tuned"],
+    # EPEL on RHEL; Fedora ships these in its own repos.
+    "extra": ["certbot", "python3-certbot-nginx", "htop"],
+}
+
+# The sshd drop-in the webapp config step writes.  The role summary warns
+# about PermitRootLogin only once this file is recorded planted.
+WEBAPP_SSHD_HARDENING = "/etc/ssh/sshd_config.d/00-hardening.conf"
+
+# Section names as the ladder's "Skipping <name> section" lines print them.
+SECTION_SKIP_NAMES = {
+    "rpm": "RPM", "users": "Users", "config": "Config", "network": "Network",
+    "storage": "Storage", "nonrpm": "Non-RPM", "kernel": "Kernel",
+    "selinux": "SELinux", "scheduled": "Scheduled", "services": "Services",
+}
+
 RPMFUSION_URL = "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{major}.noarch.rpm"
 
 RPMFUSION_PACKAGES = {
@@ -636,6 +655,11 @@ class Driftify:
             1 for s in SECTIONS
             if s not in self.skip and s in self._IMPLEMENTED
         )
+        self.is_role = profile in ROLES
+        # (section, status, text) per role item: "planted" or "skipped".
+        self._role_log = []
+        if self.is_role:
+            self._total = sum(1 for s, _step in self._role_steps() if s not in self.skip)
         self._appuser_created = True  # cleared if useradd appuser fails at runtime
         self._dbuser_created  = True  # cleared if useradd dbuser fails at runtime
         # (status, text) per unit-state case: "planted" or "skipped".
@@ -647,6 +671,9 @@ class Driftify:
 
     def needs_profile(self, level: str) -> bool:
         """True when the active profile includes *level*."""
+        if self.is_role:
+            raise RuntimeError(f"needs_profile({level!r}) called "
+                               f"under role profile {self.profile!r}")
         return PROFILE_RANK[self.profile] >= PROFILE_RANK[level]
 
     def run_cmd(self, cmd, check=True, capture=False):
@@ -978,6 +1005,8 @@ class Driftify:
         When adding or changing what a section does at a given profile
         level, update this method AND _print_summary() to match.
         """
+        if self.is_role:
+            return self._role_plan_lines()
         lines = []
         active = [s for s in SECTIONS
                   if s in self._IMPLEMENTED and s not in self.skip]
@@ -1208,12 +1237,11 @@ class Driftify:
         legacy stamp is removed only after its replacement is saved.
         """
         path, kind, recorded = read_existing_stamp()
-        is_role = self.profile in ROLES
-        if kind == "unreadable" and is_role:
+        if kind == "unreadable" and self.is_role:
             _error(f"cannot read the driftify stamp at {path}; "
                    f"revert the VM snapshot before running {self.profile}")
             sys.exit(1)
-        if kind in ("ladder", "role") and (is_role or kind == "role") \
+        if kind in ("ladder", "role") and (self.is_role or kind == "role") \
                 and recorded != self.profile:
             _error(f"this host already ran driftify --profile {recorded}; "
                    f"revert the VM snapshot before running {self.profile}")
@@ -1239,24 +1267,31 @@ class Driftify:
         _banner(f"{_I.SAILBOAT}  driftify — {self.profile} profile on "
                 f"{self.os_id} {self.os_major}")
 
+        if self.is_role and self.is_el8:
+            _error("webapp supports RHEL 9, RHEL 10, CentOS Stream 9 and 10, and Fedora")
+            sys.exit(1)
+
         self._run_start()
 
-        self.drift_rpm()
-        self.drift_services()
-        self.drift_config()
-        self.drift_network()
-        self.drift_storage()
-        self.drift_users()
-        # WARNING: drift_scheduled(), drift_containers(), and drift_secrets()
-        # must all run after drift_users().  drift_scheduled() writes crontabs
-        # owned by appuser; drift_containers() chowns files under /home/appuser/;
-        # drift_secrets() writes into /home/appuser/.  Reordering breaks silently.
-        self.drift_scheduled()
-        self.drift_containers()
-        self.drift_kernel()
-        self.drift_selinux()
-        self.drift_nonrpm()
-        self.drift_secrets()
+        if self.is_role:
+            self._run_role()
+        else:
+            self.drift_rpm()
+            self.drift_services()
+            self.drift_config()
+            self.drift_network()
+            self.drift_storage()
+            self.drift_users()
+            # WARNING: drift_scheduled(), drift_containers(), and drift_secrets()
+            # must all run after drift_users().  drift_scheduled() writes crontabs
+            # owned by appuser; drift_containers() chowns files under /home/appuser/;
+            # drift_secrets() writes into /home/appuser/.  Reordering breaks silently.
+            self.drift_scheduled()
+            self.drift_containers()
+            self.drift_kernel()
+            self.drift_selinux()
+            self.drift_nonrpm()
+            self.drift_secrets()
 
         if not self.dry_run:
             self.stamp.finish()
@@ -4155,6 +4190,9 @@ domain=INTERNAL
         _info(f"             inspectah refine {tarball_name}")
 
     def _print_summary(self) -> None:
+        if self.is_role:
+            self._print_role_summary()
+            return
         elapsed = time.monotonic() - self._t0
         m, s = divmod(int(elapsed), 60)
 
@@ -4363,6 +4401,201 @@ domain=INTERNAL
             _info(f"{_I.ROCKET}  Run inspectah: sudo ./driftify.py --run-inspectah")
             _info(f"             or: sudo inspectah scan")
 
+    # ── Role profiles ─────────────────────────────────────────────────────
+
+    def _role_steps(self) -> list:
+        """Return the active role's (section, method) steps, in run order."""
+        # Order matters: rpm installs what later steps check for; users comes
+        # before app.env, whose group is myapp (config), and before the unit
+        # that runs as myapp (services); the static tree exists (storage)
+        # before SELinux labels it; the labels and the boolean are set before
+        # nginx starts; services come last, so `systemctl enable --now` starts
+        # units whose files, accounts and labels already exist.
+        return {
+            "webapp": [
+                ("rpm", self._webapp_rpm),
+                ("users", self._webapp_users),
+                ("config", self._webapp_config),
+                ("network", self._webapp_network),
+                ("storage", self._webapp_storage),
+                ("nonrpm", self._webapp_nonrpm),
+                ("kernel", self._webapp_kernel),
+                ("selinux", self._webapp_selinux),
+                ("scheduled", self._webapp_scheduled),
+                ("services", self._webapp_services),
+            ],
+        }[self.profile]
+
+    def _run_role(self) -> None:
+        """Run each role step not skipped by --skip-<section>."""
+        for section, step in self._role_steps():
+            if section in self.skip:
+                _skip(f"Skipping {SECTION_SKIP_NAMES[section]} section (--skip-{section})")
+                continue
+            self._next_step(section)
+            step()
+
+    def _role_record(self, section: str, status: str, text: str) -> None:
+        """Record one role item as "planted" or "skipped".  Never called in a dry run."""
+        self._role_log.append((section, status, text))
+
+    def _role_abort(self, reason: str) -> None:
+        """Stop the role run: print *reason*, the summary so far, and exit 1."""
+        _error(reason)
+        self._print_role_summary(stopped=True)
+        sys.exit(1)
+
+    def _role_prove(self, section: str, text: str, check, on_fail: str = "abort") -> bool:
+        """Record *text* planted when *check()* passes.
+
+        On failure, record it skipped (on_fail="skip") or abort the run.  A dry
+        run proves nothing and calls nothing.
+        """
+        if self.dry_run:
+            return True
+        if check():
+            self._role_record(section, "planted", text)
+            return True
+        if on_fail == "skip":
+            self._role_record(section, "skipped", text)
+            return False
+        self._role_abort(f"{text}: proof failed")
+
+    def _role_prereq(self, section: str, item: str, check, reason: str) -> bool:
+        """True when *item*'s prerequisite holds; otherwise record *item* skipped.
+
+        Chain calls with `and` so only the first missing prerequisite is
+        recorded.  A dry run checks nothing.
+        """
+        if self.dry_run or check():
+            return True
+        self._role_record(section, "skipped", f"{item}: {reason}")
+        return False
+
+    def _role_cmd(self, section: str, text: str, argv: list) -> bool:
+        """Run *argv* and prove it by its exit code; a failure aborts."""
+        result = self.run_cmd(argv, check=False)
+        return self._role_prove(section, text, lambda: result.returncode == 0)
+
+    def _role_write(self, section: str, text: str, path: str, content: str,
+                    mode: int = 0o644) -> None:
+        """Write *path* and prove it exists; a missing file aborts."""
+        self._write_managed_text(path, content, mode=mode)
+        self._role_prove(section, text, lambda: self._path_exists(path))
+
+    def _probe(self, argv: list) -> tuple:
+        """Run a read-only proof command silently; return (returncode, stdout)."""
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, check=False)
+        except FileNotFoundError:
+            return 127, ""
+        return result.returncode, result.stdout
+
+    def _path_exists(self, path_str: str) -> bool:
+        """True when *path_str* exists.  A role's only file-existence probe."""
+        return Path(path_str).exists()
+
+    def _role_package_counts(self) -> tuple:
+        """Return (base, extra, total) for WEBAPP_PACKAGES; Fedora folds extra into base."""
+        base = len(WEBAPP_PACKAGES["base"])
+        extra = len(WEBAPP_PACKAGES["extra"])
+        if self._is_fedora():
+            return base + extra, 0, base + extra
+        return base, extra, base + extra
+
+    def _role_plan_lines(self) -> list:
+        """Return the plan line of each non-skipped role step: its docstring's first line."""
+        lines = []
+        for section, step in self._role_steps():
+            if section in self.skip:
+                continue
+            line = step.__doc__.strip().splitlines()[0]
+            if section == "rpm":
+                _base, _extra, total = self._role_package_counts()
+                repos = "" if self._is_fedora() else "EPEL + "
+                line += f" ({repos}{total} packages)"
+            lines.append(line)
+        return lines
+
+    def _print_role_summary(self, stopped: bool = False) -> None:
+        """Print the role's banner, recorded outcomes (plan in a dry run), stamp and hint."""
+        elapsed = time.monotonic() - self._t0
+        m, s = divmod(int(elapsed), 60)
+        if stopped:
+            _banner(f"{_I.ERROR}  driftify stopped "
+                    f"({self.profile} profile, {m}m {s:02d}s)")
+        else:
+            _banner(f"{_I.CHECK}  driftify complete "
+                    f"({self.profile} profile, {m}m {s:02d}s)")
+
+        if self.dry_run:
+            _info("Dry run: nothing was planted")
+            for line in self._role_plan_lines():
+                _sub(line)
+        else:
+            for section, _step in self._role_steps():
+                records = [(status, text) for sec, status, text in self._role_log
+                           if sec == section]
+                if not records:
+                    continue
+                _info(f"{SECTION_ICONS[section]}  {SECTION_SKIP_NAMES[section]}:")
+                for status, text in records:
+                    _sub(f"{status}: {text}")
+
+        if any(status == "planted" and WEBAPP_SSHD_HARDENING in text
+               for _sec, status, text in self._role_log):
+            print()
+            _warn(f"WARNING: PermitRootLogin no was written to {WEBAPP_SSHD_HARDENING}.")
+            _warn("         sshd enforces it from its next restart or reboot.")
+
+        print()
+        _info(f"{_I.STAMP}  Stamp file: {STAMP_PATH}")
+        if not self.run_inspectah:
+            _info(f"{_I.ROCKET}  Run inspectah: sudo ./driftify.py --run-inspectah")
+            _info(f"             or: sudo inspectah scan")
+
+    # Role steps.  The first docstring line of each is its plan line.
+
+    def _webapp_rpm(self) -> None:
+        """Enable EPEL (RHEL), install nginx, PostgreSQL client, certbot and admin tools"""
+        pass
+
+    def _webapp_users(self) -> None:
+        """Create the myapp service account from a sysusers.d file and a deploy login user with sudo rights for app restarts"""
+        pass
+
+    def _webapp_config(self) -> None:
+        """Configure nginx with TLS in front of the app, app settings, sshd hardening, chrony, journald, logrotate and limits"""
+        pass
+
+    def _webapp_network(self) -> None:
+        """Open http and https in firewalld and add backend hosts to /etc/hosts"""
+        pass
+
+    def _webapp_storage(self) -> None:
+        """Create the static file tree under /srv/www/myapp"""
+        pass
+
+    def _webapp_nonrpm(self) -> None:
+        """Deploy the app under /opt/myapp with a gunicorn venv"""
+        pass
+
+    def _webapp_kernel(self) -> None:
+        """Tune network sysctls for a busy web server and select the throughput-performance tuned profile"""
+        pass
+
+    def _webapp_selinux(self) -> None:
+        """Let nginx reach the app (httpd_can_network_connect) and label the static tree httpd_sys_content_t"""
+        pass
+
+    def _webapp_scheduled(self) -> None:
+        """Add nightly session cleanup and a weekly database maintenance job in /etc/cron.d"""
+        pass
+
+    def _webapp_services(self) -> None:
+        """Enable and start nginx, the myapp gunicorn service and the certbot renewal timer"""
+        pass
+
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -4378,13 +4611,15 @@ examples:
   sudo ./driftify.py -q                       # quiet — section banners + errors only
   sudo ./driftify.py --profile minimal        # CI-friendly, fast
   sudo ./driftify.py --profile kitchen-sink   # everything
+  sudo ./driftify.py --profile webapp   # a typical web app server
   sudo ./driftify.py --skip-nonrpm            # standard minus non-RPM software
   sudo ./driftify.py --dry-run                # preview without changes
 """,
     )
     p.add_argument(
-        "--profile", choices=PROFILES, default="standard",
-        help="drift profile: minimal, standard (default), kitchen-sink",
+        "--profile", choices=PROFILES + ROLES, default="standard",
+        help="drift profile. Ladder (cumulative): minimal, standard (default), "
+             "kitchen-sink. Role (one host type): webapp",
     )
     for section in SECTIONS:
         p.add_argument(
