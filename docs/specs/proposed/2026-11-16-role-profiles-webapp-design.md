@@ -108,12 +108,21 @@ These would make the work a failure even if every test passed:
 - **No `dnf module` calls.** RHEL 10 and current Fedora have no modularity.
   On RHEL 9, nginx and postgresql install as the non-modular default
   packages with a plain `dnf install`.
-- **Python:** driftify is stdlib-only and single-file. No minimum version is
-  stated in the repo, but the module-level annotation
-  `def _run_topology(argv: list[str])` is evaluated at import, so the script
-  already needs Python 3.9 (RHEL 9's version). Role code must not raise that
-  floor: no `match`, no `X | None` annotations at function level, nothing
-  newer than 3.9.
+- **Python:** driftify is stdlib-only and single-file. Role code must not
+  raise the Python floor `driftify.py` has today. This spec does not set that
+  floor: the supported minimum is an open project question, decided outside
+  this work, and the README's stated requirement is part of that question.
+  What the script needs today, measured at `a9c4e72`: the whole file parses
+  under the Python 3.6 grammar, and the one construct that needs anything
+  newer is the function annotation `def _run_topology(argv: list[str]) ->
+  None` (`driftify.py:4373`). With no `from __future__ import annotations`,
+  it is evaluated when the module is imported, and subscripting `list` raises
+  `TypeError` before Python 3.9. The other version-bound uses are older:
+  `subprocess.run(..., capture_output=True, text=True)` (3.7, for example
+  `driftify.py:878`), and the `dict[int, str]` and `list[str]` annotations at
+  `driftify.py:3953` and `4030` annotate local variables, which are never
+  evaluated. So the script runs on 3.9 and later today. Measured by parsing
+  the file, not by running it under an older interpreter.
 - **Disposable hosts.** As for the ladder: run on a throwaway VM, restore by
   snapshot.
 
