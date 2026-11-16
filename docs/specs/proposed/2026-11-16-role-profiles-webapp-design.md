@@ -361,8 +361,11 @@ says so instead of leaving a host whose export the
 provided. Before each dependent item the role checks its prerequisite with
 the proof above; if it is missing, the item is recorded skipped with the
 reason (for example `app.env group not set: myapp account absent (users
-skipped)`), and the step continues. A prerequisite cannot be missing because
-its own step failed, because that step aborted the run.
+skipped)`), and the step continues. A prerequisite provided by a step that
+aborts on failure (users, nonrpm, config, storage, and the rpm step for its
+critical packages) cannot be missing because that step failed, because the
+failure aborted the run. `postgresql` and `certbot` are not critical
+packages, so they can be missing after an rpm step that completed.
 
 | Dependent item | Prerequisite | Provided by |
 |---|---|---|
@@ -388,9 +391,7 @@ the app answers with a gateway error, which is what that operator asked for.
 When a prerequisite of the cron file is missing, the file is not written and
 is recorded skipped with the first missing prerequisite as the reason: a cron
 job whose user, interpreter or client does not exist fails every night and
-would be carried and converted anyway. `postgresql` is not a critical
-package, so it can also be missing when its install fails; its row is
-checked the same way, as the `certbot` row is.
+would be carried and converted anyway.
 
 **Dry run** makes no proofs, checks no prerequisites and records nothing.
 Each item's helper prints its `[DRY RUN]` line, and the role prints the
@@ -696,7 +697,7 @@ Plan line: `Deploy the app under /opt/myapp with a gunicorn venv`.
 
 | Item | Outcome | Evidence |
 |---|---|---|
-| `/opt/myapp/app/` with a small Flask app (`wsgi.py`, `myapp/__init__.py`, a template), root-owned | Not carried: the operator ships app code. This is the workload exception in the content rule | measured (code under `/opt` not rendered for kitchen-sink) |
+| `/opt/myapp/app/` with a small Flask app (`wsgi.py`, `myapp/__init__.py`, a template, and `cleanup.py`, the nightly session cleanup the first cron job runs), root-owned | Not carried: the operator ships app code. This is the workload exception in the content rule | measured (code under `/opt` not rendered for kitchen-sink) |
 | `/opt/myapp/venv` from `python3 -m venv`, then `pip install` of `flask`, `gunicorn`, `psycopg[binary]` at pinned versions | Active venv `RUN` block (high confidence) plus the C-extension `# WARNING:` (`psycopg-binary` and `markupsafe` ship compiled modules), and the `python3 not found in RPM package list` `# WARNING:` when `python3` is not in the snapshot's added packages (P in [Expected totals](#expected-totals)) | measured (both warnings for kitchen-sink venvs on RHEL 10), code for the condition (`language_packages.rs:187-191`) |
 | `/opt/myapp/requirements.txt` from `_write_venv_requirements` with a pinned fallback | Makes the venv high confidence, so it renders active rather than commented out | code and measured |
 
@@ -740,7 +741,7 @@ in /etc/cron.d`.
 
 | Item | Outcome | Evidence |
 |---|---|---|
-| `/etc/cron.d/myapp-maintenance`: `15 3 * * * myapp /opt/myapp/venv/bin/python -m myapp.cleanup` and `30 4 * * 0 myapp /usr/bin/psql -h db.internal -U myapp -c 'VACUUM ANALYZE'` | Clean: converted to systemd timers | measured (all kitchen-sink cron jobs converted) |
+| `/etc/cron.d/myapp-maintenance`: `15 3 * * * myapp /opt/myapp/venv/bin/python /opt/myapp/app/cleanup.py` and `30 4 * * 0 myapp /usr/bin/psql -h db.internal -U myapp -c 'VACUUM ANALYZE'` | Clean: converted to systemd timers | measured (all kitchen-sink cron jobs converted) |
 | No at jobs, no per-user crontab, no `@reboot` | n/a | |
 
 ### services
@@ -1424,7 +1425,8 @@ When each is fixed, the role's expected totals change through B, R or P as
 - Exact pins for `flask`, `gunicorn` and `psycopg[binary]` (wheels on every
   target, as above) and the fallback `requirements.txt`.
 - The Flask app's content, kept small: one page that names the app, and the
-  `/health` route the `myapp` proof calls.
+  `/health` route the `myapp` proof calls, and `cleanup.py`, a few lines that
+  remove expired session files and exit 0 when there are none.
 - The exact text of `settings.toml`, the cron commands, the canned PEM text
   in the test recorder, and the plan and summary lines, within what this spec
   states.
