@@ -2,7 +2,8 @@
 
 **Date:** 2026-11-16
 **Status:** Proposed
-**Code read at:** driftify `fdc8e62`, inspectah `82367189`
+**Code read at:** driftify `d3d6144`, inspectah `9bd03647`. Every inspectah
+reference below was checked there; `crates/` is identical at `82367189`.
 
 ## Intent
 
@@ -53,6 +54,8 @@ The full list, with what each rules out, is in [Decisions](#decisions).
    differs from it is visible as a regression in driftify or in inspectah.
 4. Adding a second role means writing one more set of section methods and one
    more table, nothing else.
+5. The rendered Containerfile of a `webapp` export builds into an image with
+   `podman build` ([Decisions](#decisions), item 9).
 
 ## Non-goals
 
@@ -247,7 +250,8 @@ The stamp moves to `/var/lib/driftify.stamp` for every profile (see
 `kind` field, `"ladder"` or `"role"`, so a reader can tell the two apart
 without knowing the role names. A stamp written by an older driftify has no
 `kind`; its kind is read from `profile` (a name in `PROFILES` is a ladder
-stamp, a name in `ROLES` a role stamp).
+stamp, a name in `ROLES` a role stamp). A stamp whose `kind` disagrees with
+its `profile` is unreadable.
 
 `run()` does these in this order, for every profile:
 
@@ -258,8 +262,9 @@ stamp, a name in `ROLES` a role stamp).
    `main()`, whose root check (`driftify.py:4409`) would otherwise stop a
    non-root test first.
 2. **Read the existing stamp.** `STAMP_PATH` if it exists, otherwise
-   `LEGACY_STAMP_PATH`. The stamp is unreadable when it is not valid JSON,
-   not a JSON object, or has no `profile` that names a ladder rung or a role.
+   `LEGACY_STAMP_PATH`. The stamp is unreadable when it cannot be opened, is
+   not valid JSON, is not a JSON object, or has no `profile` that names a
+   ladder rung or a role.
 3. **Apply the refusals.**
 
    | This run | Stamp found | Result |
@@ -331,8 +336,9 @@ stub every proof in one place.
 | Static tree label | `stat -c %C /srv/www/myapp/static` contains `httpd_sys_content_t` | abort |
 | firewalld services | `firewall-cmd --query-service=http` and `--query-service=https` print `yes` | recorded skipped (nginx still answers locally) |
 | tuned profile | `tuned-adm active` names `throughput-performance` | recorded skipped |
-| nginx, myapp | `systemctl is-enabled <unit>` prints `enabled` and `systemctl is-active <unit>` prints `active` | abort |
-| `certbot-renew.timer` | listed by `systemctl list-unit-files certbot-renew.timer`, then enabled and active as above | not listed (certbot is an EPEL extra and may not install): recorded skipped. Listed but not enabled and active: recorded skipped |
+| nginx | `systemctl is-enabled nginx` prints `enabled` and `systemctl is-active nginx` prints `active` | abort |
+| myapp | enabled as above, and `curl -sf http://127.0.0.1:8000/health` exits 0 within 5 tries 1 s apart. `is-active` alone is not proof: the unit has no `Type=`, so it is `simple` and reads `active` as soon as gunicorn is forked (recalled) | abort |
+| `certbot-renew.timer` | `systemctl list-unit-files certbot-renew.timer` output names `certbot-renew.timer` (the output, not the exit code), then enabled and active as for nginx | not named (certbot is an EPEL extra and may not install): recorded skipped. Named but not enabled and active: recorded skipped |
 
 **Abort** means `_role_abort(reason)`: print an error naming the item and
 the failed proof, print the summary of what was recorded so far, and exit 1.
@@ -358,6 +364,7 @@ its own step failed, because that step aborted the run.
 | `app.env` group, starting `myapp.service` | `myapp` account | users |
 | starting `myapp.service` | the venv's `gunicorn` | nonrpm |
 | static tree label | `/srv/www/myapp/static` | storage |
+| static tree label | the fcontext rule (`semanage`) | rpm |
 
 When `myapp.service` cannot start for a missing prerequisite, the unit file
 is still written and enabled without `--now`, and the start is recorded
@@ -473,8 +480,8 @@ The evidence column says where each expectation comes from:
 - **measured** means the same kind of item was seen in a real export: a RHEL
   10.2 aarch64 kitchen-sink scan, inspectah `0.9.0-beta.5`, snapshot schema
   28. The `webapp` item itself has not been scanned yet.
-- **code** means read from inspectah's renderer or collector at `82367189`,
-  with no export seen.
+- **code** means read from inspectah's renderer or collector at the commit in
+  the header, with no export seen.
 - **recalled** means from packaging or systemd knowledge, not checked in code
   or on a host.
 
@@ -541,25 +548,28 @@ is an unowned file under `/etc` that none of the unowned-file exclusion lists
 names (`crates/collect/src/inspectors/config/walk.rs:44-188`), so it is
 carried in the config tree and copied into the image by the `COPY
 config/etc/ /etc/` line (`crates/pipeline/src/render/containerfile.rs:1594`).
-No collector or renderer reads `sysusers.d`: the only match for `sysusers` in
-`crates/` is the name of an unrelated renderer test fixture
-(`crates/pipeline/tests/smoke_render_2b.rs:145`). So the file produces no
-FIXME, advisory or `RUN` line.
+No collector or renderer reads `sysusers.d`: the only matches for `sysusers`
+in `crates/` are in one renderer test about skip-strategy users
+(`crates/pipeline/tests/smoke_render_2b.rs:145-400`), which reads no file. So
+the file produces no FIXME, advisory or `RUN` line.
 
-**When the account exists in the migrated image: at boot, not at build.** The
-rendered Containerfile copies the file and runs nothing that reads it, so the
-built image's `/etc/passwd` has no `myapp` (code, above). The account is
-created when `systemd-sysusers.service` runs during boot, before
-`sysinit.target`, so before `myapp.service` starts. That boot step is
-recalled systemd behavior, not verified on a bootc host: the unit is
-conditioned on `ConditionNeedsUpdate=/etc`, and the image ships no
-`/etc/.updated` (inspectah excludes it from the config tree,
-`walk.rs:59`), so it runs on first boot. The
-[acceptance check](#acceptance-on-a-real-host) proves the build half: the
-built image has the file and no account, and running `systemd-sysusers` in a
-container from it creates the account. Nothing in the code shows the
-boot-created account failing to work; the boot half stays open until an image
-built from a `webapp` export is booted.
+**When the account exists in the migrated image: not at build; at first boot
+is unverified.** The rendered Containerfile copies the file after the package
+install and runs nothing that reads it, so the built image's `/etc/passwd`
+has no `myapp` (code, above). Whether the account is created at first boot of
+the migrated image is **unverified** and rests on recalled systemd behavior:
+that `systemd-sysusers.service` runs before `sysinit.target`, so before
+`myapp.service`, and only when `ConditionNeedsUpdate=/etc` holds. That
+condition compares `/etc/.updated` with `/usr`. The bootc base image may
+carry its own `/etc/.updated`, and an ostree deployment normalizes `/usr`
+timestamps, so the condition may be false on first boot even though the
+export adds no `/etc/.updated`. If it is false, the account is never created
+and `myapp.service` fails on its unknown `User=`. The
+[acceptance check](#acceptance-on-a-real-host) gates on the build half (the
+built image has the file and no account, and `systemd-sysusers` run in a
+container from it creates the account) and records, without gating, how
+`ConditionNeedsUpdate=/etc` evaluates in the built image. Only booting an
+image built from a `webapp` export closes the boot half.
 
 **What that means for ownership.** Nothing the image carries or builds may
 need `myapp` at build time, because it does not exist then:
@@ -720,14 +730,14 @@ certbot renewal timer`.
 | Item | Outcome | Evidence |
 |---|---|---|
 | `/etc/systemd/system/myapp.service`: `User=myapp`, `EnvironmentFile=/etc/myapp/app.env`, `ExecStart=/opt/myapp/venv/bin/gunicorn -w 4 -b 127.0.0.1:8000 wsgi:app`, `WorkingDirectory=/opt/myapp/app`, `StateDirectory=myapp`, `LogsDirectory=myapp`, `[Install] WantedBy=multi-user.target` | Clean `enable` row; unit file in the config tree | code: the "holds a redacted value" omission applies to template instances only (`InstanceConfigNotStaged` in `unit_plan.rs`), and this unit is not one. No renderer reads `User=` |
-| `systemctl enable --now nginx myapp`, each proved enabled and active | Clean `enable` rows | measured |
-| `systemctl enable --now certbot-renew.timer` when the unit file is listed (shipped by the certbot package), proved enabled and active; recorded skipped otherwise | Clean `enable` row | code |
+| `systemctl enable --now nginx myapp`, each proved as in [Outcomes](#outcomes-proofs-and-aborts) (`myapp` by its health route) | Clean `enable` rows | measured |
+| `systemctl enable --now certbot-renew.timer` when `list-unit-files` names it (shipped by the certbot package), proved enabled and active; recorded skipped otherwise | Clean `enable` row | code |
 | No masks, no `Also=` pairs, no static units, no socket and service splits, no `.upholds`, no template instances, no SysVinit or xinetd | n/a | |
 
 ### Starting host
 
 Every count below assumes this starting host. The acceptance script checks
-the first three and stops when one does not hold.
+the first three and the scan-root rule, and stops when one does not hold.
 
 - driftify has never run on it: no `/var/lib/driftify.stamp` and no
   `/etc/driftify.stamp`.
@@ -735,13 +745,18 @@ the first three and stops when one does not hold.
 - SELinux is enforcing.
 - A fresh install of the target OS from its standard installer or cloud
   image, registered (RHEL) with BaseOS and AppStream, with firewalld running,
-  and nothing else changed.
+  and nothing else changed except podman, installed before driftify runs.
+- The driftify checkout and the inspectah binary sit outside inspectah's
+  default scan roots (`/opt`, `/srv`, `/usr/local`, `/var/www`,
+  `nonrpm.rs:68`), for example under `/root`. Inside them, the binary or the
+  git checkout is collected as non-RPM software and adds a `# WARNING:`
+  block (`containerfile.rs:1828-1850`).
 - DHCP networking: no static NetworkManager connections, no `route-*` files,
   no non-default `ip rule` entries. The stock contents of `/etc/iproute2`
   are counted by R below, not assumed away.
-- Network access to the distro repos, EPEL (RHEL) and PyPI; podman, and a
-  login to the registry that serves the OS's bootc base image, for the build
-  check.
+- Network access to the distro repos, EPEL (RHEL) and PyPI, and, for the
+  build, a `podman login` to the registry that serves the bootc base image
+  named in the Containerfile's `FROM` (for RHEL, `registry.redhat.io`).
 
 ### Expected totals
 
@@ -779,6 +794,7 @@ Counts for the rendered `Containerfile` unless stated.
 | `config/etc/sysusers.d/myapp.conf` in the export | present | present | code (`walk.rs:44-188`, `containerfile.rs:1594`) |
 | `secrets-review.md` | names the TLS key, the certificate and `DATABASE_PASSWORD` | same | measured |
 | Files naming `driftify.stamp` in the export | none | none | code (see [Fix 3](#3-the-stamp-ends-up-in-the-image)) |
+| `podman build` of the export | succeeds | succeeds | not measured: no export has been built. Steps that can fail it (code): EPEL, the venv's PyPI fetch, the fcontext guard (`selinux.rs:725`), `bootc container lint` (`containerfile.rs:2648`) |
 
 For comparison, the same RHEL 10 kitchen-sink export has 4 operator FIXMEs,
 10 lines containing FIXME, 7 advisories, 1 omitted unit, 3 warnings and 6
@@ -860,20 +876,28 @@ with Python 3.15.2: `Ran 171 tests`, `FAILED (failures=1, errors=9)`:
 - `TestPrintSummary.test_summary_nonzero_counts_on_real_run` (failure)
 
 Repairing them is not part of this work; the suite has its own backlog
-item. None of them exercises code the role calls (the ladder's raw
-`os.chmod` at `driftify.py:1488`, the missing `pytest`, and the nested
-stdout redirect in the base class are the causes seen), so none blocks a new
-test. Two harness changes are needed for the new tests and are in scope; see
+item. The causes seen: the ladder's raw `os.chmod` at `driftify.py:1488`, the
+missing `pytest`, the nested stdout redirect in the base class, a stale
+count (`TestPrintSummary` asserts `2 enabled`, the summary prints `3
+enabled`), and four `PermissionError`s from a dry run reading the macOS host's
+root-only `/etc/krb5.keytab` (`driftify.py:2873`), which make `TestRunOrdering`
+red. None of these is on the role path, so none blocks a new test. But
+`TestRunOrdering` and `TestPrintSummary` are the existing guards on `run()`
+and `_print_summary()`, the two shared functions this work changes most, so
+a baseline taken on macOS alone would let a ladder regression in either pass.
+The keytab cause is host-specific: in a Linux container with no
+`/etc/krb5.keytab`, `TestRunOrdering` should pass (inferred, not run). Two
+harness changes are needed for the new tests and are in scope; see
 [Harness](#harness).
 
-The pass criterion:
+The pass criterion, applied separately on macOS and in a Linux container
+running the RHEL 9 Python (3.9), for example UBI 9:
 
 1. Before writing code, the builder records the failing test IDs at the
-   starting commit on the platform they test on.
-2. After the work, every failing test ID is on that list. A baseline failure
-   that starts passing is fine.
-3. Every new test passes on macOS and in a Linux container running the RHEL 9
-   Python (3.9), for example UBI 9.
+   starting commit.
+2. After the work, every failing test ID is on that platform's list. A
+   baseline failure that starts passing is fine.
+3. Every new test passes.
 
 New tests that capture stdout use the exit-then-enter pattern of
 `test_write_managed_text_skips_a_dangling_symlink`
@@ -883,8 +907,10 @@ is what produces the `tearDown` `IndexError` above.
 ### Harness
 
 1. **`DriftifyTestCase.setUp`** creates a per-test temp directory and points
-   both `driftify.STAMP_PATH` and `driftify.LEGACY_STAMP_PATH` into it;
-   `tearDown` restores both. Without this, every existing test that calls
+   both `driftify.STAMP_PATH` and `driftify.LEGACY_STAMP_PATH` into it, and
+   registers their restore with `addCleanup`, which runs even when
+   `tearDown` raises (it does in the known-bad `TestUsers` test,
+   `tests/test_driftify.py:27`). Without this, every existing test that calls
    `run()` reads, and on a root Linux host could remove, the real stamps.
    Tests that already set `STAMP_PATH` themselves keep working.
 2. **`RoleRunTestCase`**, a new subclass of `RedirectedFixtureTestCase`, runs
@@ -901,18 +927,25 @@ is what produces the `tearDown` `IndexError` above.
      `CompletedProcess` with exit 0. Canned side effects: for `openssl`, it
      writes fixed PEM text to the `-keyout` and `-out` paths in the argv; for
      `pip freeze`, it returns fixed stdout;
-   - stubs `_probe` with a table of passing answers (each `rpm -q`, `id`,
-     `getent`, `getsebool` printing `on`, `stat -c %C` printing
-     `httpd_sys_content_t`, `tuned-adm active`, `firewall-cmd
-     --query-service`, `systemctl is-enabled` and `is-active`,
-     `systemctl list-unit-files certbot-renew.timer`, the gunicorn
-     `--version`), which a negative test overrides for one key;
-   - patches `shutil.which` to report every tool present and
-     `socket.gethostname` to return `webapp-test`;
+   - stubs `_probe` with a table of passing answers (each `rpm -q`,
+     `getsebool` printing `on`, `stat -c %C` printing `httpd_sys_content_t`,
+     `tuned-adm active`, `firewall-cmd --query-service`, `systemctl
+     is-enabled` and `is-active`, `systemctl list-unit-files
+     certbot-renew.timer` naming the timer, the gunicorn `--version`, the
+     health `curl`), which a negative test overrides for one key. The `id`
+     and `getent` answers are stateful: a name fails until the recorder has
+     seen the `useradd` or `systemd-sysusers` that creates it, and passes
+     afterwards, so test 4 records the fresh-host `useradd` and test 6's
+     second run records none;
+   - patches `shutil.which` to report every tool present,
+     `socket.gethostname` to return `webapp-test`, `time.sleep` to return at
+     once, and `_dnf_is_v5` to `lambda: os_id == "fedora"` for the OS under
+     test;
    - patches `detect_os` to the OS under test and calls `run()` with `-y`.
 
-   The recorded run is the run a real host takes after its rpm step, with no
-   dependence on the machine running the test.
+   Every patch is undone with `addCleanup`. The recorded run is the run a
+   real host takes after its rpm step, with no dependence on the machine
+   running the test.
 
 ### Unit tests (`tests/test_driftify.py`)
 
@@ -930,9 +963,10 @@ New class `TestWebappRole`, on `DriftifyTestCase` and `RoleRunTestCase`:
 4. **Recorded-run manifest: the staleness guard.** For each of the three
    OSes, a recorded run produces a manifest: the sorted list of
    `(path relative to the temp root, mode, sha256 of content)` for every file
-   in the tree except the stamp, and the ordered list of recorded argv, with
-   the TLS helper's temp directory replaced by `<tmp>`. The test compares it
-   with an explicit expected manifest per OS. Any change to a file's content
+   in the tree except the stamp, with a symlink listed as `(path, "link",
+   target)`, and the ordered list of recorded argv, with the TLS helper's
+   temp directory replaced by `<tmp>`. The test compares it with an explicit
+   expected manifest per OS; Fedora's dnf argv carry `--skip-unavailable`. Any change to a file's content
    or mode, a new or removed file, or a changed command fails it, including a
    change made inside `_set_tuned_profile` or `_add_selinux_fcontext`. The
    test's docstring says how to regenerate the manifest and to update the
@@ -981,19 +1015,24 @@ New class `TestWebappRole`, on `DriftifyTestCase` and `RoleRunTestCase`:
    `openssl req -new -x509 -key /etc/pki/tls/private/myapp.key`, the key's
    hash is unchanged and the certificate is written. (b) Both present: no
    `openssl` call. (c) The same as (a) with the real `openssl` in a temp
-   tree, skipped when `openssl` is not on PATH: the certificate's public key
+   tree, skipped when `openssl` is not on PATH. The runner maps every argv
+   element under `/etc/` through the harness's `map_path` before running
+   `openssl`, so it never reads the host's `/etc`, and the production helper
+   is unchanged. The certificate's public key
    (`openssl x509 -pubkey -noout`) equals the key's (`openssl pkey -pubout`).
 8. **Proofs and aborts.** (a) The dnf call exits 0 and `rpm -q htop` exits 1:
    the run completes and the summary records `htop` as skipped. (b) `rpm -q
    nginx` exits 1: `run()` exits 1, the stamp's `finished` is `null`, and the
    summary printed before exit lists the outcomes recorded so far. (c)
-   `systemctl is-active myapp` prints `failed`: `run()` exits 1. (d)
-   `certbot-renew.timer` is not listed: the timer is recorded skipped and the
+   `systemctl is-active myapp` prints `active` and the health `curl` fails
+   on every try: `run()` exits 1. (d)
+   `list-unit-files` does not name `certbot-renew.timer`: the timer is recorded skipped and the
    run completes.
 9. **Skipped prerequisites.** `--skip-users` with `id myapp` failing: the
    recorded run completes with exit 0, raises nothing, makes no `chgrp`
    call, and records the `app.env` group and the `myapp.service` start as
-   skipped.
+   skipped. `--skip-rpm` with `semanage` absent: the run completes with exit
+   0 and records the fcontext rule and the static tree label as skipped.
 10. **Plan and summary.** The plan lists one line per non-skipped role step,
     taken from docstrings; `--skip-selinux` removes that line; the summary
     prints recorded outcomes and never a ladder line; a dry-run summary says
@@ -1064,9 +1103,14 @@ records the exit code and whether the real package installed (see
 The builder then runs this script as root, from a driftify checkout, on a
 fresh snapshot of each of RHEL 9, RHEL 10 and Fedora that meets the
 [starting host](#starting-host), and records B, P, H, R, every count, the
-inspectah version and the date in the role's table in
-`docs/coverage-detail.md`. The script exits non-zero at the first check that
-fails.
+inspectah version, the `ConditionNeedsUpdate=/etc` result and the date in the
+role's table in `docs/coverage-detail.md`. The script exits non-zero at the
+first check that fails.
+
+A failed `podman build` fails acceptance, including one caused by an
+inspectah defect, which the builder reports against inspectah
+([Decisions](#decisions), item 9). What the script gates on in the built
+image is in [The `myapp` account](#the-myapp-account).
 
 ```bash
 #!/usr/bin/env bash
@@ -1075,11 +1119,16 @@ set -euo pipefail
 fail()   { echo "FAIL: $*" >&2; exit 1; }
 count()  { grep -c -- "$1" "$2" || true; }
 expect() { [ "$2" -eq "$3" ] || fail "$1: got $2, want $3"; echo "ok   $1 = $2"; }
+in_scan_root() { case "$1" in /opt/*|/srv/*|/usr/local/*|/var/www/*) return 0;; esac; return 1; }
 
 # Starting host
 [ ! -e /var/lib/driftify.stamp ] && [ ! -e /etc/driftify.stamp ] || fail "host already ran driftify"
 [ -s /etc/hostname ] || fail "/etc/hostname is empty"
 [ "$(getenforce)" = Enforcing ] || fail "SELinux is not enforcing"
+if [ -x ./inspectah ]; then INSPECTAH="$PWD/inspectah"
+else INSPECTAH=$(command -v inspectah) || fail "inspectah not found"; fi
+! in_scan_root "$PWD/" || fail "driftify checkout is inside a scan root"
+! in_scan_root "$INSPECTAH" || fail "$INSPECTAH is inside a scan root"
 
 ./driftify.py --profile webapp -y
 
@@ -1092,7 +1141,7 @@ getent passwd myapp >/dev/null || fail "myapp account missing"
 
 # A plain scan, unpacked the way run-fleet-test.sh finds its tarball
 work=$(mktemp -d) && cd "$work"
-inspectah scan
+"$INSPECTAH" scan
 tarball=$(ls -1t ./*.tar.gz | head -1)
 mkdir export && tar -xzf "$tarball" -C export --strip-components=1 && cd export
 
@@ -1118,14 +1167,20 @@ for s in myapp.key myapp.crt DATABASE_PASSWORD; do
 done
 [ -z "$(grep -rl driftify.stamp . || true)" ] || fail "an export file names driftify.stamp"
 
+# The export builds (goal 5)
+podman build -t localhost/webapp-accept . || fail "podman build failed"
+
 # The build half of the myapp account: carried, absent at build, created by sysusers
-podman build -t localhost/webapp-accept .
 podman run --rm localhost/webapp-accept test -f /etc/sysusers.d/myapp.conf || fail "sysusers file not in the image"
 if podman run --rm localhost/webapp-accept getent passwd myapp >/dev/null; then
     fail "myapp exists at build time"
 fi
 podman run --rm localhost/webapp-accept sh -c 'systemd-sysusers && getent passwd myapp' >/dev/null \
     || fail "the sysusers file does not create myapp"
+
+# Recorded, not gated: does systemd-sysusers.service's condition hold on first boot?
+echo "ConditionNeedsUpdate=/etc in the image:"
+podman run --rm localhost/webapp-accept systemd-analyze condition 'ConditionNeedsUpdate=/etc' || true
 
 echo PASS
 ```
@@ -1344,8 +1399,8 @@ When each is fixed, the role's expected totals change through B, R or P as
 
 - Exact pins for `flask`, `gunicorn` and `psycopg[binary]` (wheels on every
   target, as above) and the fallback `requirements.txt`.
-- The Flask app's content, kept small: one page that names the app, one
-  health route.
+- The Flask app's content, kept small: one page that names the app, and the
+  `/health` route the `myapp` proof calls.
 - The exact text of `settings.toml`, the cron commands, the canned PEM text
   in the test recorder, and the plan and summary lines, within what this spec
   states.
@@ -1358,7 +1413,7 @@ When each is fixed, the role's expected totals change through B, R or P as
 
 ## Decisions
 
-Mark made all eight on 2026-11-16. The design above assumes each.
+Mark made all nine on 2026-11-16. The design above assumes each.
 
 1. **Keep the `/srv/www` fcontext rule in `webapp`** (Mark, 2026-11-16). It
    is real web-host drift and nginx needs it to serve the static tree. The
@@ -1397,3 +1452,8 @@ Mark made all eight on 2026-11-16. The design above assumes each.
    not `useradd -r`** (Mark, 2026-11-16). Ruled out: keeping `useradd -r`
    and accepting that the account is missing from the output, and giving the
    account a UID in the login range.
+9. **A `webapp` export building into an image is a goal, and acceptance
+   fails if the build fails** (Mark, 2026-11-16), including a failure caused
+   by an inspectah defect, which is reported against inspectah. Ruled out:
+   building only a minimal check image for the sysusers account, and running
+   the full build without gating on it.
