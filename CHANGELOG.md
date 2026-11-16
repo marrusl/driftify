@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`run-fleet-test.sh` scans beyond the default roots** — each scan now passes `--scan-path /apps/reporting` and `--scan-home appuser`, without which the new `/apps` venv and the existing appuser home environments never reach the fleet tarballs.
+- **Stamp location**: the run record moves to /var/lib/driftify.stamp, so inspectah no longer carries it into the image; an older /etc/driftify.stamp is removed once the new one is saved.
+- **Role-stamped hosts**: a ladder run refuses a host that ran a role profile.
 
 ### Removed
 

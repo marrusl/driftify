@@ -124,7 +124,7 @@ For per-profile breakdowns of each section, see [docs/coverage-detail.md](docs/c
 - **Per-section skip flags** -- `--skip-SECTION` to leave individual categories untouched.
 - **Dry-run mode** -- `--dry-run` prints every command without executing anything.
 - **Snapshot restore** -- built for throwaway VMs; revert the VM snapshot to get a clean host back.
-- **Run record** -- writes `/etc/driftify.stamp` on completion with profile, OS, and timestamps.
+- **Run record** -- writes `/var/lib/driftify.stamp` with profile, OS, timestamps, and `kind` (ladder or role). An older `/etc/driftify.stamp` is removed once the new one is saved. A ladder run refuses a host that ran a role profile.
 - **OS auto-detection** -- reads `/etc/os-release` to adapt for EL9, EL10, and Fedora.
 - **Idempotent** -- safe to run twice without breaking the system.
 - **Fake secrets** -- plants realistic-looking but obviously synthetic credentials to exercise inspectah's redaction.

@@ -19,6 +19,17 @@ class DriftifyTestCase(unittest.TestCase):
         self.original_stamp_path = driftify.STAMP_PATH
         self.original_detect_os = driftify.detect_os
         driftify.detect_os = lambda: ("centos", 9)
+        stamp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(stamp_dir.cleanup)
+        stamp_patcher = unittest.mock.patch.object(
+            driftify, "STAMP_PATH", Path(stamp_dir.name) / "var-lib-driftify.stamp")
+        stamp_patcher.start()
+        self.addCleanup(stamp_patcher.stop)
+        legacy_patcher = unittest.mock.patch.object(
+            driftify, "LEGACY_STAMP_PATH", Path(stamp_dir.name) / "etc-driftify.stamp",
+            create=True)
+        legacy_patcher.start()
+        self.addCleanup(legacy_patcher.stop)
         self._devnull = io.StringIO()
         self._suppress = redirect_stdout(self._devnull)
         self._suppress.__enter__()
@@ -2839,3 +2850,160 @@ class TestDnfFlags(DriftifyTestCase):
                     self.assertIs(d._dnf_is_v5(), expected)
                 run.assert_called_once_with(["dnf", "--version"], capture_output=True,
                                             text=True, check=False)
+
+
+class TestStampRunStart(DriftifyTestCase):
+    """Run start reads the stamp, refuses a crossed kind and never loses the only stamp."""
+
+    LADDER_STAMP = {"started": "2026-01-01T00:00:00+00:00",
+                    "finished": "2026-01-01T00:10:00+00:00",
+                    "profile": "standard", "os_id": "centos", "os_major": 9,
+                    "kind": "ladder"}
+
+    def _drifter(self, profile, dry_run=False, yes=True):
+        d = driftify.Driftify(profile, dry_run=dry_run, skip_sections=[], yes=yes)
+        for name in dir(driftify.Driftify):
+            if name.startswith("drift_"):
+                setattr(d, name, lambda: None)
+        return d
+
+    def _write(self, path, data):
+        text = data if isinstance(data, str) else json.dumps(data)
+        path.write_text(text)
+        return text
+
+    def _run(self, d):
+        """Run d.run() and return (exit code or None, stdout, stderr)."""
+        self._suppress.__exit__(None, None, None)
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        try:
+            with redirect_stdout(out), unittest.mock.patch.object(driftify.sys, "stderr", err):
+                try:
+                    d.run()
+                except SystemExit as exc:
+                    code = exc.code
+        finally:
+            self._suppress.__enter__()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_stamp_kind(self):
+        for profile, kind in (("webapp", "role"), ("standard", "ladder")):
+            with self.subTest(profile=profile):
+                sf = driftify.StampFile()
+                sf.start(profile, "centos", 9)
+                loaded = json.loads(driftify.STAMP_PATH.read_text())
+                self.assertEqual(loaded["kind"], kind)
+        self.assertEqual(set(loaded), {"started", "finished", "profile", "os_id",
+                                       "os_major", "kind"})
+
+    def test_stamp_role_refused_on_legacy_ladder_stamp(self):
+        stamp = dict(self.LADDER_STAMP)
+        del stamp["kind"]
+        text = self._write(driftify.LEGACY_STAMP_PATH, stamp)
+        code, _out, err = self._run(self._drifter("webapp"))
+        self.assertEqual(code, 1)
+        self.assertIn("this host already ran driftify --profile standard; "
+                      "revert the VM snapshot before running webapp", err)
+        self.assertEqual(driftify.LEGACY_STAMP_PATH.read_text(), text)
+        self.assertFalse(driftify.STAMP_PATH.exists())
+
+    def test_stamp_role_refused_on_unreadable_stamp(self):
+        text = self._write(driftify.STAMP_PATH, "{not json")
+        code, _out, err = self._run(self._drifter("webapp"))
+        self.assertEqual(code, 1)
+        self.assertIn(f"cannot read the driftify stamp at {driftify.STAMP_PATH}; "
+                      "revert the VM snapshot before running webapp", err)
+        self.assertEqual(driftify.STAMP_PATH.read_text(), text)
+
+    def test_stamp_ladder_refused_on_role_stamp(self):
+        for finished in ("2026-01-01T00:10:00+00:00", None):
+            with self.subTest(finished=finished):
+                stamp = dict(self.LADDER_STAMP, profile="webapp", kind="role",
+                             finished=finished)
+                text = self._write(driftify.STAMP_PATH, stamp)
+                code, _out, err = self._run(self._drifter("standard"))
+                self.assertEqual(code, 1)
+                self.assertIn("this host already ran driftify --profile webapp; "
+                              "revert the VM snapshot before running standard", err)
+                self.assertEqual(driftify.STAMP_PATH.read_text(), text)
+
+    def test_stamp_ladder_proceeds_on_unreadable_stamp(self):
+        self._write(driftify.STAMP_PATH, "{not json")
+        code, out, _err = self._run(self._drifter("standard"))
+        self.assertIsNone(code)
+        self.assertIn(f"Existing stamp file at {driftify.STAMP_PATH} will be overwritten",
+                      out)
+        self.assertEqual(json.loads(driftify.STAMP_PATH.read_text())["profile"],
+                         "standard")
+
+    def test_stamp_ladder_sequence_accepted(self):
+        warning = f"Existing stamp file at {driftify.STAMP_PATH} will be overwritten"
+        for i, profile in enumerate(("minimal", "standard", "kitchen-sink")):
+            with self.subTest(profile=profile):
+                code, out, _err = self._run(self._drifter(profile))
+                self.assertIsNone(code)
+                if i == 0:
+                    self.assertNotIn(warning, out)
+                else:
+                    self.assertIn(warning, out)
+                loaded = json.loads(driftify.STAMP_PATH.read_text())
+                self.assertEqual((loaded["profile"], loaded["kind"]), (profile, "ladder"))
+                self.assertIsNotNone(loaded["finished"])
+
+    def test_stamp_declined_prompt_keeps_legacy(self):
+        text = self._write(driftify.LEGACY_STAMP_PATH, self.LADDER_STAMP)
+        with unittest.mock.patch("builtins.input", return_value="n"):
+            code, _out, _err = self._run(self._drifter("standard", yes=False))
+        self.assertEqual(code, 0)
+        self.assertEqual(driftify.LEGACY_STAMP_PATH.read_text(), text)
+        self.assertFalse(driftify.STAMP_PATH.exists())
+
+    def test_stamp_interrupt_keeps_legacy(self):
+        text = self._write(driftify.LEGACY_STAMP_PATH, self.LADDER_STAMP)
+        with self.subTest(at="prompt"):
+            with unittest.mock.patch("builtins.input", side_effect=KeyboardInterrupt):
+                code, _out, _err = self._run(self._drifter("standard", yes=False))
+            self.assertEqual(code, 0)
+            self.assertEqual(driftify.LEGACY_STAMP_PATH.read_text(), text)
+            self.assertFalse(driftify.STAMP_PATH.exists())
+        with self.subTest(at="save"):
+            with unittest.mock.patch.object(driftify.StampFile, "save",
+                                            side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self._run(self._drifter("standard"))
+            self.assertEqual(driftify.LEGACY_STAMP_PATH.read_text(), text)
+
+    def test_stamp_dry_run_keeps_both(self):
+        new_text = self._write(driftify.STAMP_PATH, self.LADDER_STAMP)
+        legacy_text = self._write(driftify.LEGACY_STAMP_PATH, self.LADDER_STAMP)
+        code, out, _err = self._run(self._drifter("standard", dry_run=True))
+        self.assertIsNone(code)
+        self.assertEqual(driftify.STAMP_PATH.read_text(), new_text)
+        self.assertEqual(driftify.LEGACY_STAMP_PATH.read_text(), legacy_text)
+        self.assertIn(f"[DRY RUN]{driftify._C.RESET} remove legacy stamp "
+                      f"{driftify.LEGACY_STAMP_PATH}", out)
+
+        self._write(driftify.STAMP_PATH,
+                    dict(self.LADDER_STAMP, profile="webapp", kind="role"))
+        code, _out, err = self._run(self._drifter("standard", dry_run=True))
+        self.assertEqual(code, 1)
+        self.assertIn("this host already ran driftify --profile webapp; "
+                      "revert the VM snapshot before running standard", err)
+
+    def test_stamp_completed_run_replaces_legacy(self):
+        self._write(driftify.LEGACY_STAMP_PATH, self.LADDER_STAMP)
+        code, out, _err = self._run(self._drifter("standard"))
+        self.assertIsNone(code)
+        self.assertEqual(json.loads(driftify.STAMP_PATH.read_text())["kind"], "ladder")
+        self.assertFalse(driftify.LEGACY_STAMP_PATH.exists())
+        self.assertIn(f"Removed legacy stamp {driftify.LEGACY_STAMP_PATH}", out)
+
+    def test_stamp_legacy_without_kind(self):
+        stamp = dict(self.LADDER_STAMP)
+        del stamp["kind"]
+        for path in (driftify.LEGACY_STAMP_PATH, driftify.STAMP_PATH):
+            with self.subTest(path=path.name):
+                self._write(path, stamp)
+                self.assertEqual(driftify.read_existing_stamp(),
+                                 (path, "ladder", "standard"))

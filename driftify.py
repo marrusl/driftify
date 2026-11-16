@@ -19,10 +19,12 @@ from pathlib import Path
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
-STAMP_PATH = Path("/etc/driftify.stamp")
+STAMP_PATH = Path("/var/lib/driftify.stamp")
+LEGACY_STAMP_PATH = Path("/etc/driftify.stamp")
 
 PROFILES = ("minimal", "standard", "kitchen-sink")
 PROFILE_RANK = {p: i for i, p in enumerate(PROFILES)}
+ROLES = ("webapp",)
 
 SECTIONS = [
     "rpm", "services", "config", "network", "storage",
@@ -541,7 +543,7 @@ def detect_os() -> tuple:
 # ── StampFile ────────────────────────────────────────────────────────────────
 
 class StampFile:
-    """Run record written to /etc/driftify.stamp after a successful apply."""
+    """Run record written to /var/lib/driftify.stamp after a successful apply."""
 
     def __init__(self, path=None):
         self.path = path or STAMP_PATH
@@ -562,12 +564,42 @@ class StampFile:
             "profile": profile,
             "os_id": os_id,
             "os_major": os_major,
+            "kind": "role" if profile in ROLES else "ladder",
         }
         self.save()
 
     def finish(self) -> None:
         self.data["finished"] = datetime.now(timezone.utc).isoformat()
         self.save()
+
+
+def read_existing_stamp() -> tuple:
+    """Return (path, kind, profile) for the stamp on this host.
+
+    Reads STAMP_PATH, falling back to LEGACY_STAMP_PATH.  *path* is the file
+    read, or None when neither exists.  *kind* is None (no stamp), "ladder",
+    "role" or "unreadable".  A stamp without "kind" takes it from "profile".
+    """
+    path = STAMP_PATH if STAMP_PATH.exists() else LEGACY_STAMP_PATH
+    if not path.exists():
+        return None, None, None
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return path, "unreadable", None
+    if not isinstance(data, dict):
+        return path, "unreadable", None
+    profile = data.get("profile")
+    if profile in PROFILES:
+        kind = "ladder"
+    elif profile in ROLES:
+        kind = "role"
+    else:
+        return path, "unreadable", None
+    if data.get("kind", kind) != kind:
+        return path, "unreadable", None
+    return path, kind, profile
 
 
 
@@ -1169,19 +1201,45 @@ class Driftify:
             self._step, self._total,
         )
 
+    def _run_start(self) -> None:
+        """Check the existing stamp, confirm, save the new stamp, drop the legacy one.
+
+        A refusal exits 1 before anything is written, in a dry run too.  The
+        legacy stamp is removed only after its replacement is saved.
+        """
+        path, kind, recorded = read_existing_stamp()
+        is_role = self.profile in ROLES
+        if kind == "unreadable" and is_role:
+            _error(f"cannot read the driftify stamp at {path}; "
+                   f"revert the VM snapshot before running {self.profile}")
+            sys.exit(1)
+        if kind in ("ladder", "role") and (is_role or kind == "role") \
+                and recorded != self.profile:
+            _error(f"this host already ran driftify --profile {recorded}; "
+                   f"revert the VM snapshot before running {self.profile}")
+            sys.exit(1)
+        if path is not None:
+            _warn(f"Existing stamp file at {path} will be overwritten")
+
+        self._confirm()
+
+        if not self.dry_run:
+            self.stamp.start(self.profile, self.os_id, self.os_major)
+
+        if LEGACY_STAMP_PATH.exists():
+            if self.dry_run:
+                _dry(f"remove legacy stamp {LEGACY_STAMP_PATH}")
+            else:
+                LEGACY_STAMP_PATH.unlink()
+                _info(f"Removed legacy stamp {LEGACY_STAMP_PATH}")
+
     def run(self) -> None:
         self._t0 = time.monotonic()
 
         _banner(f"{_I.SAILBOAT}  driftify — {self.profile} profile on "
                 f"{self.os_id} {self.os_major}")
 
-        if STAMP_PATH.exists():
-            _warn(f"Existing stamp file at {STAMP_PATH} will be overwritten")
-
-        self._confirm()
-
-        if not self.dry_run:
-            self.stamp.start(self.profile, self.os_id, self.os_major)
+        self._run_start()
 
         self.drift_rpm()
         self.drift_services()

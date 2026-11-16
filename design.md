@@ -553,7 +553,7 @@ Each `drift_*` method:
 
 ### Stamp File
 
-`/etc/driftify.stamp` is a JSON file written at the start of a run and updated at the end. It records run metadata only:
+`/var/lib/driftify.stamp` is a JSON file written at the start of a run and updated at the end. It records run metadata only:
 
 ```json
 {
@@ -561,11 +561,16 @@ Each `drift_*` method:
   "finished": "2025-01-15T10:32:47+00:00",
   "profile": "standard",
   "os_id": "centos",
-  "os_major": 9
+  "os_major": 9,
+  "kind": "ladder"
 }
 ```
 
 The stamp is used to record when driftify ran, which profile was applied, and which OS version was detected. It is not used for per-item tracking (files created, services changed, etc.) — the completion summary derives those counts from the profile definition, not the stamp.
+
+The stamp lives in `/var/lib`, not `/etc`, because it is host state rather than configuration, and inspectah carries unowned `/etc` files into the image it builds. It is a single file, not a directory, so inspectah does not list it as an unbacked `/var` directory either. `kind` is `"ladder"` for a rung and `"role"` for a role profile; a stamp without `kind`, written by an older driftify, takes it from `profile`.
+
+At run start driftify reads `/var/lib/driftify.stamp`, falling back to the legacy `/etc/driftify.stamp`. A ladder run refuses a host that ran a role profile, and a role run refuses a host that ran anything else or whose stamp it cannot read; a refusal exits 1, in a dry run too, before anything is written. Otherwise driftify warns that the stamp will be overwritten, asks for confirmation, saves the new stamp and only then removes the legacy file, so the only stamp on a host is never lost.
 
 ## CLI Interface
 
@@ -638,7 +643,7 @@ SELinux/Security:     2 booleans, 1 port label, 1 audit rule file
 Users/Groups:         2 users, 1 group, 1 sudoers rule, 1 SSH key
 Secrets:              6 fake credentials planted
 
-Stamp file: /etc/driftify.stamp
+Stamp file: /var/lib/driftify.stamp
 Run inspectah: sudo inspectah scan
 ```
 
@@ -677,7 +682,6 @@ Everything driftify creates, so you can audit it at a glance:
 ### Files created
 
 ```
-/etc/driftify.stamp                              # Stamp file (all profiles)
 /etc/yum.repos.d/epel*.repo                      # EPEL repo on EL (via dnf install)
 /etc/yum.repos.d/rpmfusion-free*.repo            # RPM Fusion Free on Fedora (via dnf install)
 /etc/myapp/                                       # Application config dir
@@ -723,6 +727,7 @@ Everything driftify creates, so you can audit it at a glance:
 /usr/local/bin/driftify-probe                    # Go binary
 /usr/local/bin/mystery-tool                      # Unknown-provenance binary
 /usr/local/bin/deploy.sh                         # Shell script (standard+)
+/var/lib/driftify.stamp                           # Stamp file (all profiles)
 /var/lib/myapp/                                   # App state directory
 /var/lib/myapp/data/                              # App data directory
 /var/log/myapp/                                   # App log directory
