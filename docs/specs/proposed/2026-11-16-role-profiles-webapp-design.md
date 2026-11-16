@@ -91,7 +91,7 @@ These would make the work a failure even if every test passed:
 
 - **Target OSes:** RHEL 9, RHEL 10 and current Fedora. CentOS Stream 9 and 10
   follow RHEL. EL8 is not a target (see
-  [Decisions awaiting Mark](#decisions-awaiting-mark), item 4).
+  [Decisions](#decisions), item 4).
 - **Package manager:** RHEL 9 and RHEL 10 both ship dnf 4 (RHEL 10 is dnf
   4.20). dnf5 is Fedora only. Code must not assume dnf5 from an EL major
   version.
@@ -269,8 +269,7 @@ The role path does not add a prose mirror:
   role, produces a host that is neither, and the export would be misread.
   Re-running the same role is allowed (every role step is idempotent, as the
   ladder's are). A ladder run keeps today's behavior, which the fleet test
-  relies on. This is a proposed default; see
-  [Decisions awaiting Mark](#decisions-awaiting-mark), item 5.
+  relies on. See [Decisions](#decisions), item 5.
 
 ### Flags, dry run and inspectah handoff
 
@@ -283,7 +282,7 @@ The role path does not add a prose mirror:
   so `--run-inspectah` needs no extra flags.
 - `main()` refuses `--profile webapp` on EL8 with
   `"webapp supports RHEL 9, RHEL 10, CentOS Stream 9 and 10, and Fedora"`
-  (proposed default, item 4).
+  ([Decisions](#decisions), item 4).
 
 ### The fleet test and the architect demo
 
@@ -572,6 +571,11 @@ builder chooses to print it. Any other difference is a regression.
 
 ### Acceptance on a real host
 
+Before the dnf fix ships, the implementer runs `dnf install` with one
+unknown package name beside a real one, with `--skip-broken` alone, on
+Fedora, and records whether the real package installs (see
+[Fix 1](#1-the-dnf-version-comment)).
+
 The implementer runs this on a fresh snapshot of each of RHEL 9, RHEL 10 and
 Fedora, and records the measured numbers, the inspectah version and the date
 in the role's table in `docs/coverage-detail.md`:
@@ -620,8 +624,9 @@ skipped and the rest install. On dnf5 (Fedora) the two jobs are split:
 fails the whole command unless `--skip-unavailable` is also passed. So on
 Fedora, one missing package in a group skips the entire group, which is the
 opposite of the helper's docstring. This is from dnf5's documented option
-split, recalled and not yet checked on a Fedora host; the Fedora acceptance
-run confirms or refutes it.
+split, recalled and **unverified**: it has not been checked on a Fedora host.
+Confirming it on Fedora is the first step of the fix's commit (see
+[Decisions](#decisions), item 2).
 
 **Fix.**
 
@@ -636,11 +641,14 @@ run confirms or refutes it.
 - `_try_install()` passes `--skip-broken --skip-unavailable` when
   `_dnf_is_v5()`, and `--skip-broken` otherwise.
 - A unit test patches the probe both ways and checks the command.
+- If the Fedora check shows dnf5 already skips unknown names under
+  `--skip-broken`, the fix reduces to correcting the comment: no
+  `_dnf_is_v5()`, no flag change, no ladder difference on Fedora.
 
 This touches a shared helper, so on Fedora the ladder may install packages
 it used to skip as a group. That is a fix, not a change in what the ladder
 asks for, but it is a ladder behavior difference on Fedora. See
-[Decisions awaiting Mark](#decisions-awaiting-mark), item 2.
+[Decisions](#decisions), item 2.
 
 ### 2. The curl version lock renders twice
 
@@ -765,7 +773,7 @@ totals change as the [table](#expected-totals) says.
 - **CHANGELOG.md `[Unreleased]`:** Added: the `webapp` role profile. Changed:
   the stamp moves to `/var/lib/driftify.stamp` (with the legacy cleanup).
   Fixed: `_try_install` on dnf5 skips only the unavailable package, not its
-  group (if item 2 below is approved).
+  group (unless the Fedora check in [Decisions](#decisions), item 2 shows no flag change is needed).
 
 ## Left to the builder
 
@@ -782,31 +790,35 @@ totals change as the [table](#expected-totals) says.
 - Splitting the work into commits: the three folded-in fixes each go in
   their own commit before the role.
 
-## Decisions awaiting Mark
+## Decisions
 
-Each has a proposed default that the design above already assumes.
+Mark accepted all six on 2026-11-16. The design above assumes each.
 
-1. **Keep the `/srv/www` fcontext rule in `webapp`.** Proposed: keep. It is
-   real web-host drift and nginx needs it to serve the static tree. The cost
-   is 6 lines containing the word FIXME in inspectah's build-time guard,
-   none of which asks the operator to do anything. The alternative, serving
-   static files from `/usr/share/nginx/html`, already labeled, removes all
-   six but hides a step a real migration has.
-2. **Ship the dnf5 `--skip-unavailable` fix with this work.** Proposed: yes,
-   as its own commit. It changes ladder behavior on Fedora (a group with one
-   missing package now installs the rest instead of nothing), which touches
-   the "ladder unchanged" decision. The alternative is a comment-only fix
-   now and the flag fix later.
-3. **Move the stamp to `/var/lib/driftify.stamp` on the driftify side.**
-   Proposed: yes, with the legacy cleanup. It changes a documented path that
-   anyone's own scripts may read. The alternative is an inspectah exclusion
-   for `/etc/driftify.stamp`.
-4. **Refuse `webapp` on EL8.** Proposed: refuse with a clear message. EL8 is
-   not a stated target, and the role has not been designed for its Python 3.6
-   or its package set.
-5. **Refuse a role run on a host stamped by a different profile.** Proposed:
-   refuse, so a `webapp` export is never a mixed host. The alternative is
+1. **Keep the `/srv/www` fcontext rule in `webapp`** (Mark, 2026-11-16). It
+   is real web-host drift and nginx needs it to serve the static tree. The
+   cost is 6 lines containing the word FIXME in inspectah's build-time
+   guard, none of which asks the operator to do anything. Ruled out: serving
+   static files from `/usr/share/nginx/html`, already labeled, which removes
+   all six but hides a step a real migration has.
+2. **Ship the dnf5 `--skip-unavailable` fix with this work, as its own
+   commit** (Mark, 2026-11-16). It changes ladder behavior on Fedora (a
+   group with one missing package now installs the rest instead of
+   nothing), which touches the "ladder unchanged" decision. Condition: the
+   dnf5 behavior is unverified, so confirming it on a real Fedora host is
+   the first step of that commit, before any code changes. If the check
+   shows dnf5 already skips unknown names under `--skip-broken`, the fix
+   reduces to correcting the comment. Ruled out: a comment-only fix now and
+   the flag fix later.
+3. **Move the stamp to `/var/lib/driftify.stamp` on the driftify side, with
+   the legacy cleanup** (Mark, 2026-11-16). It changes a documented path
+   that anyone's own scripts may read. Ruled out: an inspectah exclusion for
+   `/etc/driftify.stamp`.
+4. **Refuse `webapp` on EL8 with a clear message** (Mark, 2026-11-16). EL8
+   is not a stated target, and the role has not been designed for its
+   Python 3.6 or its package set. Ruled out: attempting EL8 support.
+5. **Refuse a role run on a host stamped by a different profile** (Mark,
+   2026-11-16), so a `webapp` export is never a mixed host. Ruled out:
    today's warning-only behavior.
-6. **The operator-FIXME budget of 2 for `webapp`.** Proposed: 2
-   (`/etc/hosts` and the boolean). A lower budget means dropping the
-   `/etc/hosts` entries, which a real web host commonly has.
+6. **The operator-FIXME budget of 2 for `webapp`: `/etc/hosts` and the
+   boolean** (Mark, 2026-11-16). Ruled out: a lower budget, which means
+   dropping the `/etc/hosts` entries a real web host commonly has.
