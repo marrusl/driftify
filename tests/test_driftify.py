@@ -1,11 +1,15 @@
+import contextlib
+import hashlib
 import io
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import unittest
 import unittest.mock
+from collections import namedtuple
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -3009,7 +3013,351 @@ class TestStampRunStart(DriftifyTestCase):
                                  (path, "ladder", "standard"))
 
 
-class TestWebappRole(DriftifyTestCase):
+# One recorded role run: code is 0 or the SystemExit code; argv, probes and
+# calls are the run_cmd, _probe and interleaved ("cmd"|"probe", argv) transcripts;
+# stdout holds stdout and stderr interleaved; drifter is the Driftify instance.
+RoleRun = namedtuple("RoleRun", "code argv probes calls root stdout drifter")
+
+ROLE_RUN_HOSTNAME = "webapp-test"
+ROLE_RUN_FLASK_PIN = "3.1.0"
+ROLE_RUN_KEY_PEM = "-----BEGIN PRIVATE KEY-----\nWEBAPPTESTKEY\n-----END PRIVATE KEY-----\n"
+ROLE_RUN_CERT_PEM = "-----BEGIN CERTIFICATE-----\nWEBAPPTESTCERT\n-----END CERTIFICATE-----\n"
+ROLE_RUN_SEED_FILES = {
+    "etc/chrony.conf": "pool 2.rhel.pool.ntp.org iburst\n",
+    "etc/hosts": (
+        "127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4\n"
+        "::1         localhost localhost.localdomain localhost6 localhost6.localdomain6\n"),
+}
+# Passing answers for the role's read-only proofs, keyed by joined argv.
+ROLE_RUN_PROBES = {
+    "/opt/myapp/venv/bin/gunicorn --version": (0, "gunicorn (version 23.0.0)"),
+    "getsebool httpd_can_network_connect": (0, "httpd_can_network_connect --> on"),
+    "stat -c %C /srv/www/myapp/static": (0, "system_u:object_r:httpd_sys_content_t:s0"),
+    "firewall-cmd --query-service=http": (0, "yes"),
+    "firewall-cmd --query-service=https": (0, "yes"),
+    "tuned-adm active": (0, "Current active profile: throughput-performance"),
+    "systemctl list-unit-files certbot-renew.timer":
+        (0, "certbot-renew.timer enabled enabled"),
+    "curl -sf http://127.0.0.1:8000/health": (0, "ok"),
+}
+for _unit in ("nginx", "myapp", "certbot-renew.timer"):
+    ROLE_RUN_PROBES[f"systemctl is-enabled {_unit}"] = (0, "enabled")
+    ROLE_RUN_PROBES[f"systemctl is-active {_unit}"] = (0, "active")
+# id and getent answers once an account exists; before that they fail.
+ROLE_RUN_ACCOUNTS = {
+    "myapp": ("uid=990(myapp) gid=990(myapp) groups=990(myapp)", "myapp:x:990:"),
+    "deploy": ("uid=1001(deploy) gid=1001(deploy) groups=1001(deploy),10(wheel)",
+               "deploy:x:1001:"),
+}
+
+# Spec unit test 5: one entry per item of the content rule's no-list, as
+# (item, pattern, scope).  Scope "argv" is each run_cmd argv joined with
+# spaces, "argv0" its first element, "path" each file path in the tree,
+# "content" each file's text (a link's target), "all" every one of those.
+ROLE_FORBIDDEN_PATTERNS = [
+    ("masks", r"\bsystemctl\s+mask\b", "all"),
+    ("masks", r"\btmp\.mount\b", "all"),
+    ("Also= pairs", r"(?m)^\s*Also=", "all"),
+    (".upholds", r"\bUpholds=", "all"),
+    (".upholds", r"\.upholds\b", "all"),
+    ("hand links to static units", r"\.(wants|requires)/", "all"),
+    ("socket and service splits", r"\.socket\b", "all"),
+    ("at jobs", r"^at\s", "argv"),
+    ("at jobs", r"\batd\b", "all"),
+    ("SysVinit, xinetd", r"/etc/(rc\.d/)?init\.d/", "all"),
+    ("SysVinit, xinetd", r"\bchkconfig\b", "all"),
+    ("SysVinit, xinetd", r"\bxinetd\b", "all"),
+    ("module streams", r"\bdnf\s+module\b", "all"),
+    ("version locks", r"\bversionlock\b", "all"),
+    ("ghost packages", r"--justdb\b", "all"),
+    ("mixed arch", r"\.i686\b", "all"),
+    ("writes under /usr outside /usr/local", r"^/?usr/(?!local/)", "path"),
+    ("compiled binaries", r"^(?:.*/)?(gcc|cc|make|cmake)$", "argv0"),
+    ("GRUB, kernel arguments", r"\bgrubby\b", "all"),
+    ("GRUB, kernel arguments", r"\bgrub2-(editenv|mkconfig)\b", "all"),
+    ("GRUB, kernel arguments", r"/etc/default/grub\b", "all"),
+    ("GRUB, kernel arguments", r"\bkargs\.d\b", "all"),
+    ("GRUB, kernel arguments", r"/etc/kernel/cmdline\b", "all"),
+    ("modules-load, modprobe", r"\bmodules-load\.d\b", "all"),
+    ("modules-load, modprobe", r"\bmodprobe\.d\b", "all"),
+    ("custom SELinux modules", r"\bsemodule\b", "all"),
+    ("custom SELinux modules", r"\bcheckmodule\b", "all"),
+    ("NFS, CIFS", r"\bnfs\b", "all"),
+    ("NFS, CIFS", r"\bcifs\b", "all"),
+    ("static NetworkManager connections", r"\.nmconnection\b", "all"),
+    ("static NetworkManager connections", r"\bnmcli\b", "all"),
+    ("identity stacks", r"\bsssd\b", "all"),
+    ("identity stacks", r"\bipa\b", "all"),
+    ("identity stacks", r"(?i)\bkrb5\b", "all"),
+    ("identity stacks", r"(?i)\bkerberos\b", "all"),
+    ("identity stacks", r"\bwinbind\b", "all"),
+    ("identity stacks", r"\brealm\b", "all"),
+    ("units configured to fail", r"ExecStart=/(usr/)?bin/(true|false)\b", "all"),
+]
+
+
+class RoleRunTestCase(RedirectedFixtureTestCase):
+    """Runs a whole real (non-dry) role run into a temp tree and records it.
+
+    Spec § Harness item 2.  Every host path the role writes or tests goes
+    through map_path into the run's root; run_cmd and _probe are recorders
+    that answer from ROLE_RUN_PROBES, the stateful accounts, *probe* and
+    *cmd_rc*.  A probe with no answer, or a write outside the run's root, the
+    stamp directory and the TLS helper's temp directory, fails the test.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._role_accounts = {}  # root -> account names created by its runs
+
+    def map_path(self, path_str):
+        """Map an absolute host path into the latest role_run's root."""
+        root = self._role_root
+        path = Path(path_str)
+        if path.is_relative_to(root):
+            return path
+        return root / str(path).lstrip("/")
+
+    def role_run(self, os_pair=("rhel", 10), skip=(), probe=None, cmd_rc=None,
+                 missing_tools=(), root=None, run_openssl=False):
+        """Run `--profile webapp -y` for *os_pair* and return a RoleRun.
+
+        probe: {joined argv: (rc, stdout)}, ahead of every other answer.
+        cmd_rc: {joined-argv prefix: rc} for run_cmd; the longest prefix wins.
+        root: a previous run's root, to run again on the same tree and accounts.
+        run_openssl: run the real openssl, its /etc/ arguments mapped into root.
+        """
+        os_id, _major = os_pair
+        if root is None:
+            td = tempfile.TemporaryDirectory()
+            self.addCleanup(td.cleanup)
+            root = Path(td.name)
+            seeds = dict(ROLE_RUN_SEED_FILES, **{"etc/nginx/nginx.conf": STOCK_NGINX_CONF})
+            for rel, text in seeds.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+                (root / rel).chmod(0o644)
+        self._role_root = root
+        accounts = self._role_accounts.setdefault(str(root), set())
+        probe = probe or {}
+        cmd_rc = cmd_rc or {}
+        self._role_tmpdirs = tmpdirs = []
+        argv_log, probe_log, calls = [], [], []
+
+        for target, value in (
+                ("shutil.which",
+                 lambda name, *_a, **_k: None if name in missing_tools else f"/usr/bin/{name}"),
+                ("socket.gethostname", lambda: ROLE_RUN_HOSTNAME),
+                ("time.sleep", lambda _seconds: None)):
+            patcher = unittest.mock.patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        with unittest.mock.patch.object(driftify, "detect_os", lambda: os_pair):
+            d = driftify.Driftify("webapp", dry_run=False, skip_sections=list(skip), yes=True)
+        d._dnf_is_v5 = lambda: os_id == "fedora"
+
+        def mapped(path_str):
+            return str(self.map_path(path_str))
+
+        write, append = d._write_managed_text, d._append_managed_block
+        ensure_dir, apply_directives = d._ensure_dir, d._apply_directives
+        write_if_absent, ensure_symlink = d._write_if_absent, d._ensure_symlink
+        path_exists = d._path_exists
+        d._write_managed_text = lambda p, content, mode=0o644: write(mapped(p), content, mode)
+        d._append_managed_block = lambda p, *a, **k: append(mapped(p), *a, **k)
+        d._ensure_dir = lambda p: ensure_dir(self.map_path(p))
+        d._apply_directives = lambda p, directives: apply_directives(mapped(p), directives)
+        d._write_if_absent = lambda p, *a, **k: write_if_absent(mapped(p), *a, **k)
+        d._ensure_symlink = lambda link, target: ensure_symlink(mapped(link), target)
+        d._path_exists = lambda p: path_exists(mapped(p))
+
+        def in_tmpdir(path_str):
+            return any(Path(path_str).is_relative_to(t) for t in tmpdirs)
+
+        def fake_openssl(cmd):
+            for flag, text, mode in (("-keyout", ROLE_RUN_KEY_PEM, 0o600),
+                                     ("-out", ROLE_RUN_CERT_PEM, 0o644)):
+                if flag in cmd:
+                    dest = cmd[cmd.index(flag) + 1]
+                    out = Path(dest) if in_tmpdir(dest) else self.map_path(dest)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(text)
+                    out.chmod(mode)
+
+        def run_cmd(cmd, check=True, capture=False):
+            cmd = [str(c) for c in cmd]
+            argv_log.append(cmd)
+            calls.append(("cmd", cmd))
+            joined = " ".join(cmd)
+            prefixes = [k for k in cmd_rc if joined.startswith(k)]
+            rc = cmd_rc[max(prefixes, key=len)] if prefixes else 0
+            stdout = ""
+            if rc == 0 and cmd[0] == "openssl" and run_openssl:
+                real = [mapped(c) if c.startswith("/etc/") else c for c in cmd]
+                rc = subprocess.run(real, capture_output=True, check=False).returncode
+            elif rc == 0 and cmd[0] == "openssl":
+                fake_openssl(cmd)
+            elif rc == 0 and cmd[0] == "systemd-sysusers":
+                accounts.add("myapp")
+            elif rc == 0 and cmd[0] == "useradd":
+                accounts.add(cmd[-1])
+            elif rc == 0 and cmd[0].endswith("/pip") and cmd[1:2] == ["freeze"]:
+                stdout = f"flask=={ROLE_RUN_FLASK_PIN}\n"
+            if check and rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd)
+            return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
+
+        def probe_cmd(argv):
+            argv = [str(a) for a in argv]
+            probe_log.append(argv)
+            calls.append(("probe", argv))
+            key = " ".join(argv)
+            if key in probe:
+                return probe[key]
+            name = argv[-1]
+            if name in ROLE_RUN_ACCOUNTS and argv[:-1] in (["id"], ["getent", "group"]):
+                if name not in accounts:
+                    return (1, "") if argv[0] == "id" else (2, "")
+                id_line, group_line = ROLE_RUN_ACCOUNTS[name]
+                return 0, id_line if argv[0] == "id" else group_line
+            if argv[:2] == ["rpm", "-q"] and len(argv) == 3:
+                return 0, f"{name}-1.0-1.x86_64"
+            if key in ROLE_RUN_PROBES:
+                return ROLE_RUN_PROBES[key]
+            self.fail(f"role_run has no answer for probe {key!r}; "
+                      f"add it to ROLE_RUN_PROBES or pass probe=")
+
+        d.run_cmd = run_cmd
+        d._probe = probe_cmd
+
+        code = self._role_run_guarded(d, root, tmpdirs)
+        return RoleRun(code, argv_log, probe_log, calls, root,
+                       self._role_output, d)
+
+    def _role_run_guarded(self, d, root, tmpdirs):
+        """Call d.run() with output captured and writes held to the allowed trees.
+
+        Records each tempfile.mkdtemp directory into *tmpdirs*.  Sets
+        self._role_output; returns 0 or the SystemExit code.
+        """
+        allowed = [root, driftify.STAMP_PATH.parent, driftify.LEGACY_STAMP_PATH.parent]
+        escapes = []
+        in_mkdtemp = []
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+        def check(path, writes=True):
+            if in_mkdtemp or not writes or not isinstance(path, (str, bytes, os.PathLike)):
+                return
+            real = Path(os.path.realpath(os.fsdecode(path)))
+            if str(real) == os.path.realpath(os.devnull):
+                return
+            if not any(real.is_relative_to(os.path.realpath(a))
+                       for a in allowed + tmpdirs):
+                escapes.append(str(path))
+                raise AssertionError(f"role run wrote outside its root: {path}")
+
+        def guarded(func, writes):
+            def wrapper(path, *args, **kwargs):
+                if "dir_fd" not in kwargs:
+                    check(path, writes(args, kwargs))
+                return func(path, *args, **kwargs)
+            return wrapper
+
+        def guarded_pair(func, first_written):
+            """Guard the second path, and the first when *first_written* (not a link target)."""
+            def wrapper(first, second, *args, **kwargs):
+                if "dir_fd" not in kwargs and "src_dir_fd" not in kwargs:
+                    if first_written:
+                        check(first)
+                    check(second)
+                return func(first, second, *args, **kwargs)
+            return wrapper
+
+        def open_writes(args, kwargs):
+            mode = args[0] if args else kwargs.get("mode", "r")
+            return any(c in mode for c in "wax+")
+
+        def os_open_writes(args, kwargs):
+            flags = args[0] if args else kwargs.get("flags", 0)
+            return bool(flags & write_flags)
+
+        def always(_args, _kwargs):
+            return True
+
+        real_mkdtemp = tempfile.mkdtemp
+
+        def mkdtemp(*args, **kwargs):
+            in_mkdtemp.append(True)
+            try:
+                path = real_mkdtemp(*args, **kwargs)
+            finally:
+                in_mkdtemp.pop()
+            tmpdirs.append(path)
+            return path
+
+        patches = [unittest.mock.patch("tempfile.mkdtemp", mkdtemp)]
+        for target, func, writes in (
+                ("builtins.open", open, open_writes),
+                ("io.open", io.open, open_writes),
+                ("os.open", os.open, os_open_writes),
+                ("os.chmod", os.chmod, always),
+                ("os.chown", os.chown, always),
+                ("os.mkdir", os.mkdir, always)):
+            patches.append(unittest.mock.patch(target, guarded(func, writes)))
+        for target, func, first_written in (("os.symlink", os.symlink, False),
+                                            ("os.rename", os.rename, True),
+                                            ("os.replace", os.replace, True)):
+            patches.append(unittest.mock.patch(target, guarded_pair(func, first_written)))
+
+        # Exit-then-enter, as in test_write_managed_text_skips_a_dangling_symlink.
+        self._suppress.__exit__(None, None, None)
+        out = io.StringIO()
+        code = 0
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(redirect_stdout(out))
+                stack.enter_context(unittest.mock.patch.object(driftify.sys, "stderr", out))
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                try:
+                    d.run()
+                except SystemExit as exc:
+                    code = exc.code
+        finally:
+            self._suppress.__enter__()
+        self._role_output = out.getvalue()
+        # check() raises at the write; this catches a role that swallowed it.
+        self.assertEqual(escapes, [], self._role_output)
+        return code
+
+    def manifest(self, run):
+        """Return {"files": [[rel, mode, sha256] | [rel, "link", target]], "argv": [...]}.
+
+        Files are every file and link under run.root except the stamps, sorted;
+        each TLS helper temp directory in the argv reads <tmp>.
+        """
+        stamps = {driftify.STAMP_PATH.resolve(), driftify.LEGACY_STAMP_PATH.resolve()}
+        files = []
+        for path in sorted(run.root.rglob("*")):
+            rel = path.relative_to(run.root).as_posix()
+            if path.is_symlink():
+                files.append([rel, "link", os.readlink(path)])
+            elif path.is_file() and path.resolve() not in stamps:
+                files.append([rel, oct(stat.S_IMODE(path.stat().st_mode)),
+                              hashlib.sha256(path.read_bytes()).hexdigest()])
+        argv = []
+        for cmd in run.argv:
+            masked = []
+            for arg in cmd:
+                for tmp in self._role_tmpdirs:
+                    arg = arg.replace(tmp, "<tmp>")
+                masked.append(arg)
+            argv.append(masked)
+        return {"files": files, "argv": argv}
+
+
+class TestWebappRole(RoleRunTestCase):
     """The webapp role: selection, ladder guard, runner, plan and summary."""
 
     PLAN_LINES = [
@@ -3228,6 +3576,50 @@ class TestWebappRole(DriftifyTestCase):
         loaded = json.loads(driftify.STAMP_PATH.read_text())
         self.assertEqual((loaded["profile"], loaded["kind"]), ("webapp", "role"))
         self.assertIsNotNone(loaded["finished"])
+
+    def _forbidden_hits(self, run):
+        """Return (item, pattern, where) for each ROLE_FORBIDDEN_PATTERNS match in *run*."""
+        texts = {"argv": [" ".join(a) for a in run.argv],
+                 "argv0": [a[0] for a in run.argv if a],
+                 "path": [], "content": []}
+        for path in sorted(run.root.rglob("*")):
+            if path.is_dir() and not path.is_symlink():
+                continue
+            texts["path"].append("/" + path.relative_to(run.root).as_posix())
+            texts["content"].append(os.readlink(path) if path.is_symlink()
+                                    else path.read_text(errors="replace"))
+        texts["all"] = texts["argv"] + texts["path"] + texts["content"]
+        return [(item, pattern, text[:80])
+                for item, pattern, scope in ROLE_FORBIDDEN_PATTERNS
+                for text in texts[scope] if re.search(pattern, text)]
+
+    def test_recorded_run_smoke(self):
+        self._forbid_ladder()
+        for target in self.TARGETS:
+            with self.subTest(os=target):
+                run = self.role_run(os_pair=target)
+                self.assertEqual(run.code, 0, run.stdout)
+                self.assertEqual((run.drifter.os_id, run.drifter.os_major), target)
+                stamp = json.loads(driftify.STAMP_PATH.read_text())
+                self.assertEqual((stamp["profile"], stamp["kind"]), ("webapp", "role"))
+                self.assertIsNotNone(stamp["finished"])
+                self.assertFalse(driftify.STAMP_PATH.resolve().is_relative_to(
+                    run.root.resolve()))
+                # role_run itself fails the test on any write outside run.root.
+                self.assertEqual([a for kind, a in run.calls if kind == "cmd"], run.argv)
+                self.assertEqual([a for kind, a in run.calls if kind == "probe"], run.probes)
+                for rel in ("etc/nginx/nginx.conf", "etc/chrony.conf", "etc/hosts"):
+                    self.assertTrue((run.root / rel).is_file(), rel)
+
+    def test_role_avoids_forbidden_patterns(self):
+        for target in self.TARGETS:
+            with self.subTest(os=target):
+                run = self.role_run(os_pair=target)
+                self.assertEqual(run.code, 0, run.stdout)
+                self.assertEqual(self._forbidden_hits(run), [])
+        # The check itself finds a planted corner case.
+        planted = run._replace(argv=run.argv + [["systemctl", "mask", "tmp.mount"]])
+        self.assertIn("masks", {item for item, _p, _w in self._forbidden_hits(planted)})
 
     def test_el8_refusal(self):
         argv = ["driftify.py", "--profile", "webapp", "--dry-run"]
