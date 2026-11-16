@@ -370,15 +370,27 @@ its own step failed, because that step aborted the run.
 | TLS pair | `openssl` | rpm |
 | fcontext rule | `semanage` (`policycoreutils-python-utils`) | rpm |
 | `certbot-renew.timer` | `certbot` package | rpm |
-| `app.env` group, starting `myapp.service` | `myapp` account | users |
+| `app.env` group | `myapp` account and `myapp` group (`id myapp`, `getent group myapp`) | users |
+| starting `myapp.service` | `myapp` account | users |
 | starting `myapp.service` | the venv's `gunicorn` | nonrpm |
+| starting `myapp.service` | `/etc/myapp/app.env` (`EnvironmentFile=` has no `-` prefix) | config |
+| starting `nginx`, when `conf.d/myapp.conf` was written | the TLS pair that file names | config, through `openssl` from rpm |
+| `/etc/cron.d/myapp-maintenance` | `myapp` account (the jobs' user) | users |
+| `/etc/cron.d/myapp-maintenance` | the venv (its `gunicorn --version` proof; the first job runs its `python`) | nonrpm |
+| `/etc/cron.d/myapp-maintenance` | `postgresql` package (the second job runs `psql`) | rpm |
 | static tree label | `/srv/www/myapp/static` | storage |
 | static tree label | the fcontext rule (`semanage`) | rpm |
 
-When `myapp.service` cannot start for a missing prerequisite, the unit file
-is still written and enabled without `--now`, and the start is recorded
-skipped. A started `nginx` without the app answers with a gateway error,
-which is what that operator asked for.
+When `nginx` or `myapp.service` cannot start for a missing prerequisite, the
+unit is still enabled without `--now` (for `myapp.service`, its unit file is
+still written), and the start is recorded skipped. A started `nginx` without
+the app answers with a gateway error, which is what that operator asked for.
+When a prerequisite of the cron file is missing, the file is not written and
+is recorded skipped with the first missing prerequisite as the reason: a cron
+job whose user, interpreter or client does not exist fails every night and
+would be carried and converted anyway. `postgresql` is not a critical
+package, so it can also be missing when its install fails; its row is
+checked the same way, as the `certbot` row is.
 
 **Dry run** makes no proofs, checks no prerequisites and records nothing.
 Each item's helper prints its `[DRY RUN]` line, and the role prints the
@@ -1107,7 +1119,9 @@ Tests 11 and 13 pin those.
 Before the dnf fix ships, the builder runs `dnf install` with one unknown
 package name beside a real one, with `--skip-broken` alone, on Fedora, and
 records the exit code and whether the real package installed (see
-[Fix 1](#1-the-dnf-version-comment)).
+[Fix 1](#1-the-dnf-version-comment)). A current Fedora container is enough
+for that check ([Decisions](#decisions), item 10); the role's acceptance
+below still needs real hosts.
 
 The builder then runs this script as root, from a driftify checkout, on a
 fresh snapshot of each of RHEL 9, RHEL 10 and Fedora that meets the
@@ -1222,9 +1236,10 @@ skipped and the rest install. On dnf5 (Fedora) the two jobs are split:
 fails the whole command unless `--skip-unavailable` is also passed. So on
 Fedora, one missing package in a group skips the entire group, which is the
 opposite of the helper's docstring. This is from dnf5's documented option
-split, recalled and **unverified**: it has not been checked on a Fedora host.
+split, recalled and **unverified**: it has not been checked on Fedora.
 Confirming it on Fedora, with the exit code recorded, is the first step of
-the fix's commit (see [Decisions](#decisions), item 2).
+the fix's commit, and a current Fedora container is enough for it (see
+[Decisions](#decisions), items 2 and 10).
 
 **Fix.**
 
@@ -1422,7 +1437,7 @@ When each is fixed, the role's expected totals change through B, R or P as
 
 ## Decisions
 
-Mark made all nine on 2026-11-16. The design above assumes each.
+Mark made all ten on 2026-11-16. The design above assumes each.
 
 1. **Keep the `/srv/www` fcontext rule in `webapp`** (Mark, 2026-11-16). It
    is real web-host drift and nginx needs it to serve the static tree. The
@@ -1434,10 +1449,10 @@ Mark made all nine on 2026-11-16. The design above assumes each.
    commit** (Mark, 2026-11-16). It changes ladder behavior on Fedora (a
    group with one missing package now installs the rest instead of
    nothing), which touches the "ladder unchanged" decision. Condition: the
-   dnf5 behavior is unverified, so confirming it on a real Fedora host is
-   the first step of that commit, before any code changes. If the check
-   shows dnf5 already skips unknown names under `--skip-broken`, the fix
-   reduces to correcting the comment. Ruled out: a comment-only fix now and
+   dnf5 behavior is unverified, so confirming it on Fedora (in a container,
+   item 10) is the first step of that commit, before any code changes. If
+   the check shows dnf5 already skips unknown names under `--skip-broken`,
+   the fix reduces to correcting the comment. Ruled out: a comment-only fix now and
    the flag fix later.
 3. **Move the stamp to `/var/lib/driftify.stamp` on the driftify side, with
    the legacy cleanup** (Mark, 2026-11-16). It changes a documented path
@@ -1466,3 +1481,10 @@ Mark made all nine on 2026-11-16. The design above assumes each.
    by an inspectah defect, which is reported against inspectah. Ruled out:
    building only a minimal check image for the sysusers account, and running
    the full build without gating on it.
+10. **The dnf5 check that gates the dnf fix may run in a Fedora container**
+    (Mark, 2026-11-16). How dnf treats a package name with no match is
+    userspace behavior, so a container shows it. The fix commits still land
+    before the role ([Left to the builder](#left-to-the-builder)), and the
+    role's acceptance still runs on real hosts. Ruled out: holding the fix
+    and all role work for a Fedora VM, and relaxing the rule that the fix
+    commits land before the role.
