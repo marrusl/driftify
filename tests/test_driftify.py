@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -7,8 +8,8 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from collections import namedtuple
@@ -3051,8 +3052,7 @@ for _unit in ("nginx", "myapp", "certbot-renew.timer"):
 # id and getent answers once an account exists; before that they fail.
 ROLE_RUN_ACCOUNTS = {
     "myapp": ("uid=990(myapp) gid=990(myapp) groups=990(myapp)", "myapp:x:990:"),
-    "deploy": ("uid=1001(deploy) gid=1001(deploy) groups=1001(deploy),10(wheel)",
-               "deploy:x:1001:"),
+    "deploy": ("uid=1100(deploy) gid=1100(deploy) groups=1100(deploy)", "deploy:x:1100:"),
 }
 
 # Spec unit test 5: one entry per item of the content rule's no-list, as
@@ -3108,7 +3108,8 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
     through map_path into the run's root; run_cmd and _probe are recorders
     that answer from ROLE_RUN_PROBES, the stateful accounts, *probe* and
     *cmd_rc*.  A probe with no answer, or a write outside the run's root, the
-    stamp directory and the TLS helper's temp directory, fails the test.
+    stamp directory and the TLS helper's temp directory, fails the test, and so
+    does a delete there or a direct subprocess.run or subprocess.Popen.
     """
 
     def setUp(self):
@@ -3147,7 +3148,8 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
         probe = probe or {}
         cmd_rc = cmd_rc or {}
         tmpdirs = []
-        real_subprocess_run = subprocess.run  # role code's own subprocess.run fails the test
+        # Role code's own subprocess.run and Popen fail the test; real openssl uses these.
+        real_subprocess_run, real_popen = subprocess.run, subprocess.Popen
         argv_log, probe_log, calls = [], [], []
 
         for target, value in (
@@ -3204,7 +3206,8 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
                 # patched to report it present: a caller checks
                 # shutil.which("openssl") before calling role_run(run_openssl=True).
                 real = [mapped(c) if c.startswith("/etc/") else c for c in cmd]
-                rc = real_subprocess_run(real, capture_output=True, check=False).returncode
+                with unittest.mock.patch.object(subprocess, "Popen", real_popen):
+                    rc = real_subprocess_run(real, capture_output=True, check=False).returncode
             elif rc == 0 and cmd[0] == "openssl":
                 fake_openssl(cmd)
             elif rc == 0 and cmd[0] == "systemd-sysusers":
@@ -3255,10 +3258,27 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
         in_mkdtemp = []
         write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
-        def check(path, writes=True):
+        def fd_path(fd):
+            """The directory an open dir_fd names, or None when it cannot be told."""
+            if hasattr(fcntl, "F_GETPATH"):  # macOS
+                return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0")[0])
+            try:
+                return os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                return None
+
+        def check(path, writes=True, dir_fd=None):
             if in_mkdtemp or not writes or not isinstance(path, (str, bytes, os.PathLike)):
                 return
-            real = Path(os.path.realpath(os.fsdecode(path)))
+            path = os.fsdecode(path)
+            if dir_fd is not None and not os.path.isabs(path):
+                base = fd_path(dir_fd)
+                if base is None:
+                    escapes.append(path)
+                    raise AssertionError(f"role run wrote outside its root: {path} "
+                                         f"under a dir_fd that cannot be resolved")
+                path = os.path.join(base, path)
+            real = Path(os.path.realpath(path))
             if str(real) == os.path.realpath(os.devnull):
                 return
             if not any(real.is_relative_to(os.path.realpath(a))
@@ -3268,18 +3288,16 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
 
         def guarded(func, writes):
             def wrapper(path, *args, **kwargs):
-                if "dir_fd" not in kwargs:
-                    check(path, writes(args, kwargs))
+                check(path, writes(args, kwargs), kwargs.get("dir_fd"))
                 return func(path, *args, **kwargs)
             return wrapper
 
         def guarded_pair(func, first_written):
             """Guard the second path, and the first when *first_written* (not a link target)."""
             def wrapper(first, second, *args, **kwargs):
-                if "dir_fd" not in kwargs and "src_dir_fd" not in kwargs:
-                    if first_written:
-                        check(first)
-                    check(second)
+                if first_written:
+                    check(first, dir_fd=kwargs.get("src_dir_fd"))
+                check(second, dir_fd=kwargs.get("dst_dir_fd", kwargs.get("dir_fd")))
                 return func(first, second, *args, **kwargs)
             return wrapper
 
@@ -3310,15 +3328,22 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
             # query the real host; role commands go through run_cmd or _probe.
             raise AssertionError(f"role run called subprocess.run directly: {argv!r}")
 
+        def no_popen(argv, *_args, **_kwargs):
+            raise AssertionError(f"role run called subprocess.Popen directly: {argv!r}")
+
         patches = [unittest.mock.patch("tempfile.mkdtemp", mkdtemp),
-                   unittest.mock.patch.object(driftify.subprocess, "run", no_subprocess)]
+                   unittest.mock.patch.object(driftify.subprocess, "run", no_subprocess),
+                   unittest.mock.patch.object(driftify.subprocess, "Popen", no_popen)]
         for target, func, writes in (
                 ("builtins.open", open, open_writes),
                 ("io.open", io.open, open_writes),
                 ("os.open", os.open, os_open_writes),
                 ("os.chmod", os.chmod, always),
                 ("os.chown", os.chown, always),
-                ("os.mkdir", os.mkdir, always)):
+                ("os.mkdir", os.mkdir, always),
+                ("os.unlink", os.unlink, always),
+                ("os.remove", os.remove, always),
+                ("os.rmdir", os.rmdir, always)):
             patches.append(unittest.mock.patch(target, guarded(func, writes)))
         for target, func, first_written in (("os.symlink", os.symlink, False),
                                             ("os.rename", os.rename, True),
@@ -3664,6 +3689,47 @@ class TestWebappRole(RoleRunTestCase):
                                         r"subprocess\.run directly: \['id', 'myapp'\]"):
                 self.role_run()
 
+    def test_role_run_refuses_direct_popen(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        marker = Path(outside.name) / "ran"
+
+        def spawn(_drifter):
+            subprocess.Popen(["touch", str(marker)]).wait()
+
+        with unittest.mock.patch.object(driftify.Driftify, "_webapp_users", spawn):
+            with self.assertRaisesRegex(AssertionError,
+                                        r"subprocess\.Popen directly: \['touch'"):
+                self.role_run()
+        self.assertFalse(marker.exists())
+
+    def test_role_run_refuses_deletes_outside_root(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        sentinel = Path(outside.name) / "sentinel"
+        subdir = Path(outside.name) / "subdir"
+
+        def unlink_by_dir_fd():
+            fd = os.open(outside.name, os.O_RDONLY)
+            try:
+                os.unlink(sentinel.name, dir_fd=fd)
+            finally:
+                os.close(fd)
+
+        for name, delete in (("os.unlink", lambda: os.unlink(sentinel)),
+                             ("os.remove", lambda: os.remove(sentinel)),
+                             ("os.rmdir", lambda: os.rmdir(subdir)),
+                             ("os.unlink with dir_fd", unlink_by_dir_fd)):
+            with self.subTest(delete=name):
+                sentinel.write_text("keep\n")
+                subdir.mkdir(exist_ok=True)
+                with unittest.mock.patch.object(driftify.Driftify, "_webapp_users",
+                                                lambda _drifter: delete()):
+                    with self.assertRaisesRegex(AssertionError, "outside its root"):
+                        self.role_run()
+                self.assertTrue(sentinel.is_file())
+                self.assertTrue(subdir.is_dir())
+
     def test_role_avoids_forbidden_patterns(self):
         for target in self.TARGETS:
             with self.subTest(os=target):
@@ -3789,6 +3855,11 @@ class TestWebappRole(RoleRunTestCase):
                      ["chown", "deploy:deploy", "/home/deploy/.ssh",
                       "/home/deploy/.ssh/authorized_keys"]):
             self.assertIn(argv, run.argv)
+        # The harness's canned id answer describes the account the role creates.
+        useradd = next(cmd for cmd in run.argv if cmd[0] == "useradd")
+        _rc, id_line = run.drifter._probe(["id", "deploy"])
+        self.assertIn(f"uid={useradd[useradd.index('-u') + 1]}(deploy)", id_line)
+        self.assertNotIn("wheel", id_line)
 
     def _file_and_mode(self, run, rel):
         path = run.root / rel
@@ -3963,10 +4034,6 @@ class TestWebappRole(RoleRunTestCase):
         self.assertIn('"/health"', package)
         template, _mode = self._file_and_mode(run, f"{app}/myapp/templates/index.html")
         self.assertIn("myapp", template)
-        # No session directory on a test host: cleanup.py has nothing to remove.
-        cleanup = subprocess.run([sys.executable, str(run.root / app / "cleanup.py")],
-                                 capture_output=True, text=True, check=False)
-        self.assertEqual((cleanup.returncode, cleanup.stderr), (0, ""))
 
         venv = driftify.MYAPP_VENV
         create = ["python3", "-m", "venv", venv]
@@ -4005,6 +4072,29 @@ class TestWebappRole(RoleRunTestCase):
                        ("selinux", "planted", "/srv/www/myapp/static httpd_sys_content_t"),
                        ("scheduled", "planted", self.CRON)):
             self.assertIn(record, log)
+
+    def test_cleanup_script_removes_only_expired_sessions(self):
+        run = self.role_run()
+        self.assertEqual(run.code, 0, run.stdout)
+        script = run.root / "opt/myapp/app/cleanup.py"
+        # Load the generated script without its entry point, so its session
+        # directory can point into a temp dir instead of the host's.
+        cleanup = {"__name__": "cleanup_under_test"}
+        exec(compile(script.read_text(), str(script), "exec"), cleanup)
+        sessions = Path(tempfile.mkdtemp(dir=run.root))
+        expired = time.time() - cleanup["MAX_AGE_SECONDS"] - 60
+        for name in ("expired.session", "fresh.session", "expired.txt"):
+            (sessions / name).write_text("data\n")
+        for name in ("expired.session", "expired.txt"):
+            os.utime(sessions / name, (expired, expired))
+
+        cleanup["SESSION_DIR"] = sessions
+        self.assertEqual(cleanup["main"](), 0)
+        self.assertEqual(sorted(p.name for p in sessions.iterdir()),
+                         ["expired.txt", "fresh.session"])
+
+        cleanup["SESSION_DIR"] = sessions / "absent"
+        self.assertEqual(cleanup["main"](), 0)
 
     def test_firewalld_not_running_is_recorded_skipped(self):
         run = self.role_run(cmd_rc={"firewall-cmd": 252}, probe={
