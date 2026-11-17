@@ -3054,6 +3054,17 @@ def role_run_health_argv(url, *flags):
             "--max-time", str(driftify.WEBAPP_HEALTH_MAX_TIME), url]
 
 
+# pip freeze prints a project's own spelling of its name (Flask), and the
+# psycopg[binary] pin as psycopg plus psycopg-binary.
+ROLE_RUN_PROBES[f"{driftify.MYAPP_VENV}/bin/pip freeze --local"] = (
+    0, driftify.WEBAPP_REQUIREMENTS_FALLBACK.replace("flask==", "Flask=="))
+# The TLS pair matches: its key and its certificate carry one public key.
+ROLE_RUN_PUBKEY_PEM = "-----BEGIN PUBLIC KEY-----\nWEBAPPTESTPUBKEY\n-----END PUBLIC KEY-----\n"
+ROLE_RUN_PUBKEY_PROBES = (f"openssl pkey -in {driftify.WEBAPP_TLS_KEY} -pubout",
+                          f"openssl x509 -in {driftify.WEBAPP_TLS_CERT} -pubkey -noout")
+for _key in ROLE_RUN_PUBKEY_PROBES:
+    ROLE_RUN_PROBES[_key] = (0, ROLE_RUN_PUBKEY_PEM)
+
 ROLE_RUN_HEALTH = role_run_health_argv(driftify.WEBAPP_HEALTH_URL)
 ROLE_RUN_HEALTH_TLS = role_run_health_argv(driftify.WEBAPP_HEALTH_TLS_URL, "-k")
 for _argv in (ROLE_RUN_HEALTH, ROLE_RUN_HEALTH_TLS):
@@ -3974,10 +3985,50 @@ class TestWebappRole(RoleRunTestCase):
         run = self.role_run(root=first.root)
         self.assertEqual(run.code, 0, run.stdout)
         self.assertFalse([cmd for cmd in run.argv if cmd[0] == "openssl"])
+        for key in ROLE_RUN_PUBKEY_PROBES:
+            self.assertIn(key.split(), run.probes)
         self.assertEqual(run.tmpdirs, [])
         self.assertEqual(self.manifest(run)["files"], before)
         for path in ("/etc/pki/tls/private/myapp.key", "/etc/pki/tls/certs/myapp.crt"):
             self.assertIn(("config", "planted", path), run.drifter._role_log)
+
+    def test_tls_rerun_after_cert_only_interruption(self):
+        first = self.role_run()
+        self.assertEqual(first.code, 0, first.stdout)
+        key = first.root / driftify.WEBAPP_TLS_KEY.lstrip("/")
+        cert = first.root / driftify.WEBAPP_TLS_CERT.lstrip("/")
+        key.unlink()
+        cert.write_text("-----BEGIN CERTIFICATE-----\nOLDCERT\n-----END CERTIFICATE-----\n")
+
+        # Interrupted after the new key is written and before the new certificate.
+        real_write = driftify.Driftify._role_write
+
+        def interrupt_at_cert(drifter, section, text, path, *args, **kwargs):
+            if path == driftify.WEBAPP_TLS_CERT:
+                raise KeyboardInterrupt
+            return real_write(drifter, section, text, path, *args, **kwargs)
+
+        with unittest.mock.patch.object(driftify.Driftify, "_role_write", interrupt_at_cert):
+            with self.assertRaises(KeyboardInterrupt):
+                self.role_run(root=first.root)
+        self.assertEqual(key.read_text(), ROLE_RUN_KEY_PEM)
+        self.assertIn("OLDCERT", cert.read_text())
+        key_hash = hashlib.sha256(key.read_bytes()).hexdigest()
+
+        # Both files exist but their public keys differ: sign a new certificate from the key.
+        pkey, x509 = ROLE_RUN_PUBKEY_PROBES
+        run = self.role_run(root=first.root, probe={
+            pkey: (0, ROLE_RUN_PUBKEY_PEM),
+            x509: (0, ROLE_RUN_PUBKEY_PEM.replace("WEBAPPTESTPUBKEY", "OLDPUBKEY"))})
+        self.assertEqual(run.code, 0, run.stdout)
+        openssl = [cmd for cmd in self.manifest(run)["argv"] if cmd[0] == "openssl"]
+        self.assertEqual(openssl, [[
+            "openssl", "req", "-new", "-x509", "-key", driftify.WEBAPP_TLS_KEY,
+            "-days", "365", "-subj", f"/CN={ROLE_RUN_HOSTNAME}", "-out", "<tmp>/myapp.crt"]])
+        self.assertEqual(hashlib.sha256(key.read_bytes()).hexdigest(), key_hash)
+        self.assertEqual(self._file_and_mode(run, driftify.WEBAPP_TLS_CERT.lstrip("/")),
+                         (ROLE_RUN_CERT_PEM, "0o644"))
+        self.assertIn(["openssl", "pkey", "-in", driftify.WEBAPP_TLS_KEY, "-pubout"], run.probes)
 
     # Checked before role_run: inside a run shutil.which reports every tool present.
     @unittest.skipUnless(shutil.which("openssl"), "openssl is not on PATH")
@@ -4084,7 +4135,10 @@ class TestWebappRole(RoleRunTestCase):
 
         log = run.drifter._role_log
         for record in (("network", "planted", "firewalld http and https services"),
+                       ("nonrpm", "planted", f"{venv} created (python3 -m venv)"),
+                       ("nonrpm", "planted", f"{venv} packages installed (pip install)"),
                        ("nonrpm", "planted", f"{venv} (gunicorn --version)"),
+                       ("nonrpm", "planted", f"{venv} pins (pip freeze)"),
                        ("kernel", "planted", "tuned profile throughput-performance"),
                        ("selinux", "planted", "httpd_can_network_connect on"),
                        ("selinux", "planted", "/srv/www/myapp/static httpd_sys_content_t"),
@@ -4154,14 +4208,53 @@ class TestWebappRole(RoleRunTestCase):
         self.assertTrue((run.root / self.CRON.lstrip("/")).is_file())
 
     def test_venv_failure_aborts(self):
-        run = self.role_run(cmd_rc={"python3 -m venv": 1},
-                            probe={f"{driftify.MYAPP_VENV}/bin/gunicorn --version": (1, "")})
+        run = self.role_run(cmd_rc={"python3 -m venv": 1})
         self.assertEqual(run.code, 1, run.stdout)
-        self.assertIn(f"{driftify.MYAPP_VENV} (gunicorn --version): proof failed", run.stdout)
+        self.assertIn(f"{driftify.MYAPP_VENV} created (python3 -m venv): proof failed",
+                      run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if cmd[0].endswith("/pip")])
         self.assertIn("driftify stopped (webapp profile, ", run.stdout)
         self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
         self.assertFalse((run.root / "opt/myapp/requirements.txt").exists())
         self.assertFalse([cmd for cmd in run.argv if cmd[0] == "setsebool"])
+
+    def test_failed_pip_with_existing_gunicorn_aborts(self):
+        # gunicorn --version still answers: an older install is left in the venv.
+        run = self.role_run(cmd_rc={f"{driftify.MYAPP_VENV}/bin/pip install": 1})
+        self.assertEqual(run.code, 1, run.stdout)
+        self.assertIn(f"{driftify.MYAPP_VENV} packages installed (pip install): proof failed",
+                      run.stdout)
+        self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+        self.assertFalse((run.root / "opt/myapp/requirements.txt").exists())
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] == "setsebool"])
+
+    def test_pinned_version_mismatch_aborts(self):
+        freeze = f"{driftify.MYAPP_VENV}/bin/pip freeze --local"
+        for case, frozen in (
+                ("older gunicorn", ROLE_RUN_PROBES[freeze][1].replace(
+                    "gunicorn==23.0.0", "gunicorn==22.0.0")),
+                ("psycopg missing", "Flask==3.1.3\ngunicorn==23.0.0\n")):
+            with self.subTest(case=case):
+                run = self.role_run(probe={freeze: (0, frozen)})
+                self.assertEqual(run.code, 1, run.stdout)
+                self.assertIn(f"{driftify.MYAPP_VENV} pins (pip freeze): proof failed",
+                              run.stdout)
+                self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+                self.assertFalse([cmd for cmd in run.argv if cmd[0] == "setsebool"])
+
+    def test_role_directories_readable_whatever_the_umask(self):
+        run = self.role_run()
+        self.assertEqual(run.code, 0, run.stdout)
+        app_dirs = ["chmod", "0755", "/opt/myapp", "/opt/myapp/app", "/opt/myapp/app/myapp",
+                    "/opt/myapp/app/myapp/templates"]
+        static_dirs = ["chmod", "0755", "/srv/www", "/srv/www/myapp", "/srv/www/myapp/static"]
+        venv = ["chmod", "-R", "go+rX", driftify.MYAPP_VENV]
+        for argv in (app_dirs, static_dirs, venv):
+            self.assertIn(argv, run.argv)
+        pip_install = next(i for i, cmd in enumerate(run.argv)
+                           if cmd[:2] == [f"{driftify.MYAPP_VENV}/bin/pip", "install"])
+        self.assertLess(pip_install, run.argv.index(venv))
+        self.assertLess(run.argv.index(static_dirs), run.argv.index(app_dirs))
 
     def test_scheduled_prereqs_record_cron_skipped(self):
         gunicorn = f"{driftify.MYAPP_VENV}/bin/gunicorn --version"

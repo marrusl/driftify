@@ -4783,8 +4783,9 @@ server {{
     def _webapp_tls_pair(self) -> None:
         """Write the self-signed TLS pair nginx serves: keep, complete or generate it.
 
-        Both files present: keep them.  Key only: sign a new certificate from
-        it.  Otherwise: generate a new pair and write the key first.
+        Both files present and carrying one public key: keep them.  Key only,
+        or a certificate that does not match the key: sign a new certificate
+        from the key.  Otherwise: generate a new pair and write the key first.
         """
         key, cert = WEBAPP_TLS_KEY, WEBAPP_TLS_CERT
         if not self._role_prereq("config", "TLS pair not generated",
@@ -4795,8 +4796,15 @@ server {{
             _dry(f"generate TLS pair {key} and {cert}")
             return
 
+        def pair_matches():
+            # An interrupt between writing a new key and its certificate leaves
+            # both files present with the old certificate: compare public keys.
+            key_rc, key_pub = self._probe(["openssl", "pkey", "-in", key, "-pubout"])
+            cert_rc, cert_pub = self._probe(["openssl", "x509", "-in", cert, "-pubkey", "-noout"])
+            return key_rc == 0 and cert_rc == 0 and bool(key_pub) and key_pub == cert_pub
+
         have_key, have_cert = self._path_exists(key), self._path_exists(cert)
-        if have_key and have_cert:
+        if have_key and have_cert and pair_matches():
             for path in (key, cert):
                 self._role_prove("config", path, lambda path=path: self._path_exists(path))
             return
@@ -4847,6 +4855,9 @@ server {{
     def _webapp_storage(self) -> None:
         """Create the static file tree under /srv/www/myapp"""
         self._ensure_dir(Path(WEBAPP_STATIC_DIR))
+        # mkdir follows root's umask; nginx must traverse the tree whatever it is.
+        self._role_cmd("storage", f"{WEBAPP_STATIC_DIR} directories mode 0755",
+                       ["chmod", "0755", "/srv/www", "/srv/www/myapp", WEBAPP_STATIC_DIR])
         for name, content in (
                 ("style.css", "body { font-family: sans-serif; margin: 2rem; }\n"),
                 ("app.js", 'document.addEventListener("DOMContentLoaded", () => {\n'
@@ -4860,6 +4871,10 @@ server {{
         """Deploy the app under /opt/myapp with a gunicorn venv"""
         app_dir = f"{MYAPP_DIR}/app"
         self._ensure_dir(Path(f"{app_dir}/myapp/templates"))
+        # mkdir follows root's umask; myapp must traverse the tree whatever it is.
+        self._role_cmd("nonrpm", f"{MYAPP_DIR} directories mode 0755",
+                       ["chmod", "0755", MYAPP_DIR, app_dir, f"{app_dir}/myapp",
+                        f"{app_dir}/myapp/templates"])
         for rel, content in (
                 ("wsgi.py", "from myapp import create_app\n\napp = create_app()\n"),
                 ("myapp/__init__.py", f"""\
@@ -4919,12 +4934,30 @@ if __name__ == "__main__":
             path = f"{app_dir}/{rel}"
             self._role_write("nonrpm", path, path, content)
 
-        # Exit codes unused: gunicorn --version proves the venv and its install.
-        self.run_cmd(["python3", "-m", "venv", MYAPP_VENV], check=False)
-        self.run_cmd([f"{MYAPP_VENV}/bin/pip", "install", "--quiet", *WEBAPP_PIP_PACKAGES],
-                     check=False)
+        self._role_cmd("nonrpm", f"{MYAPP_VENV} created (python3 -m venv)",
+                       ["python3", "-m", "venv", MYAPP_VENV])
+        self._role_cmd("nonrpm", f"{MYAPP_VENV} packages installed (pip install)",
+                       [f"{MYAPP_VENV}/bin/pip", "install", "--quiet", *WEBAPP_PIP_PACKAGES])
+        # venv and pip create files under root's umask too; myapp must read them.
+        self._role_cmd("nonrpm", f"{MYAPP_VENV} readable (go+rX)",
+                       ["chmod", "-R", "go+rX", MYAPP_VENV])
         self._role_prove("nonrpm", f"{MYAPP_VENV} (gunicorn --version)",
                          lambda: self._probe([f"{MYAPP_VENV}/bin/gunicorn", "--version"])[0] == 0)
+
+        def project(name):
+            """A pip project name in its normalized form, without extras."""
+            return re.sub(r"[-_.]+", "-", name.split("[")[0]).lower()
+
+        def pins_installed():
+            rc, frozen = self._probe([f"{MYAPP_VENV}/bin/pip", "freeze", "--local"])
+            installed = {(project(name), version.strip()) for name, sep, version
+                         in (line.partition("==") for line in frozen.splitlines()) if sep}
+            wanted = {(project(name), version) for name, version
+                      in (spec.split("==") for spec in WEBAPP_PIP_PACKAGES)}
+            return rc == 0 and wanted <= installed
+
+        # An earlier install can leave a working gunicorn at another version.
+        self._role_prove("nonrpm", f"{MYAPP_VENV} pins (pip freeze)", pins_installed)
 
         requirements = f"{MYAPP_DIR}/requirements.txt"
         self._write_venv_requirements(MYAPP_DIR, MYAPP_VENV, WEBAPP_REQUIREMENTS_FALLBACK)
