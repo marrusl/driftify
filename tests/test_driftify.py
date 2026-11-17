@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -3015,8 +3016,9 @@ class TestStampRunStart(DriftifyTestCase):
 
 # One recorded role run: code is 0 or the SystemExit code; argv, probes and
 # calls are the run_cmd, _probe and interleaved ("cmd"|"probe", argv) transcripts;
-# stdout holds stdout and stderr interleaved; drifter is the Driftify instance.
-RoleRun = namedtuple("RoleRun", "code argv probes calls root stdout drifter")
+# stdout holds stdout and stderr interleaved; drifter is the Driftify instance;
+# tmpdirs lists the tempfile.mkdtemp directories made during this run.
+RoleRun = namedtuple("RoleRun", "code argv probes calls root stdout drifter tmpdirs")
 
 ROLE_RUN_HOSTNAME = "webapp-test"
 ROLE_RUN_FLASK_PIN = "3.1.0"
@@ -3141,7 +3143,8 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
         accounts = self._role_accounts.setdefault(str(root), set())
         probe = probe or {}
         cmd_rc = cmd_rc or {}
-        self._role_tmpdirs = tmpdirs = []
+        tmpdirs = []
+        real_subprocess_run = subprocess.run  # role code's own subprocess.run fails the test
         argv_log, probe_log, calls = [], [], []
 
         for target, value in (
@@ -3194,8 +3197,11 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
             rc = cmd_rc[max(prefixes, key=len)] if prefixes else 0
             stdout = ""
             if rc == 0 and cmd[0] == "openssl" and run_openssl:
+                # Raises FileNotFoundError without openssl, and shutil.which is
+                # patched to report it present: a caller checks
+                # shutil.which("openssl") before calling role_run(run_openssl=True).
                 real = [mapped(c) if c.startswith("/etc/") else c for c in cmd]
-                rc = subprocess.run(real, capture_output=True, check=False).returncode
+                rc = real_subprocess_run(real, capture_output=True, check=False).returncode
             elif rc == 0 and cmd[0] == "openssl":
                 fake_openssl(cmd)
             elif rc == 0 and cmd[0] == "systemd-sysusers":
@@ -3233,7 +3239,7 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
 
         code = self._role_run_guarded(d, root, tmpdirs)
         return RoleRun(code, argv_log, probe_log, calls, root,
-                       self._role_output, d)
+                       self._role_output, d, tmpdirs)
 
     def _role_run_guarded(self, d, root, tmpdirs):
         """Call d.run() with output captured and writes held to the allowed trees.
@@ -3296,7 +3302,13 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
             tmpdirs.append(path)
             return path
 
-        patches = [unittest.mock.patch("tempfile.mkdtemp", mkdtemp)]
+        def no_subprocess(argv, *_args, **_kwargs):
+            # _user_exists, _group_exists and any other direct call would
+            # query the real host; role commands go through run_cmd or _probe.
+            raise AssertionError(f"role run called subprocess.run directly: {argv!r}")
+
+        patches = [unittest.mock.patch("tempfile.mkdtemp", mkdtemp),
+                   unittest.mock.patch.object(driftify.subprocess, "run", no_subprocess)]
         for target, func, writes in (
                 ("builtins.open", open, open_writes),
                 ("io.open", io.open, open_writes),
@@ -3335,7 +3347,7 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
         """Return {"files": [[rel, mode, sha256] | [rel, "link", target]], "argv": [...]}.
 
         Files are every file and link under run.root except the stamps, sorted;
-        each TLS helper temp directory in the argv reads <tmp>.
+        each temp directory *run* made (the TLS helper's) reads <tmp> in its argv.
         """
         stamps = {driftify.STAMP_PATH.resolve(), driftify.LEGACY_STAMP_PATH.resolve()}
         files = []
@@ -3350,7 +3362,7 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
         for cmd in run.argv:
             masked = []
             for arg in cmd:
-                for tmp in self._role_tmpdirs:
+                for tmp in run.tmpdirs:
                     arg = arg.replace(tmp, "<tmp>")
                 masked.append(arg)
             argv.append(masked)
@@ -3578,20 +3590,28 @@ class TestWebappRole(RoleRunTestCase):
         self.assertIsNotNone(loaded["finished"])
 
     def _forbidden_hits(self, run):
-        """Return (item, pattern, where) for each ROLE_FORBIDDEN_PATTERNS match in *run*."""
-        texts = {"argv": [" ".join(a) for a in run.argv],
-                 "argv0": [a[0] for a in run.argv if a],
-                 "path": [], "content": []}
+        """Return (item, pattern, where, text) for each ROLE_FORBIDDEN_PATTERNS match.
+
+        *where* is "argv N", "argv0 N", "path" or "<path>:<line number>";
+        *text* is the joined argv, the path or the matching line.
+        """
+        texts = {"argv": [], "argv0": [], "path": [], "content": []}
+        for n, cmd in enumerate(run.argv):
+            texts["argv"].append((f"argv {n}", " ".join(cmd)))
+            if cmd:
+                texts["argv0"].append((f"argv0 {n}", cmd[0]))
         for path in sorted(run.root.rglob("*")):
             if path.is_dir() and not path.is_symlink():
                 continue
-            texts["path"].append("/" + path.relative_to(run.root).as_posix())
-            texts["content"].append(os.readlink(path) if path.is_symlink()
-                                    else path.read_text(errors="replace"))
+            rel = "/" + path.relative_to(run.root).as_posix()
+            texts["path"].append(("path", rel))
+            body = os.readlink(path) if path.is_symlink() else path.read_text(errors="replace")
+            for lineno, line in enumerate(body.splitlines(), 1):
+                texts["content"].append((f"{rel}:{lineno}", line))
         texts["all"] = texts["argv"] + texts["path"] + texts["content"]
-        return [(item, pattern, text[:80])
+        return [(item, pattern, where, text)
                 for item, pattern, scope in ROLE_FORBIDDEN_PATTERNS
-                for text in texts[scope] if re.search(pattern, text)]
+                for where, text in texts[scope] if re.search(pattern, text)]
 
     def test_recorded_run_smoke(self):
         self._forbid_ladder()
@@ -3611,15 +3631,51 @@ class TestWebappRole(RoleRunTestCase):
                 for rel in ("etc/nginx/nginx.conf", "etc/chrony.conf", "etc/hosts"):
                     self.assertTrue((run.root / rel).is_file(), rel)
 
+    def test_manifest_masks_each_runs_own_temp_dir(self):
+        def make_tmpdir(drifter):
+            tmp = tempfile.mkdtemp()
+            drifter.run_cmd(["openssl", "genpkey", "-out", f"{tmp}/key.pem"], check=False)
+            shutil.rmtree(tmp)
+
+        with unittest.mock.patch.object(driftify.Driftify, "_webapp_config", make_tmpdir):
+            first = self.role_run()
+            second = self.role_run(root=first.root)
+        self.assertEqual(len(first.tmpdirs), 1)
+        self.assertEqual(len(second.tmpdirs), 1)
+        self.assertNotEqual(first.tmpdirs, second.tmpdirs)
+        expected = [["openssl", "genpkey", "-out", "<tmp>/key.pem"]]
+        self.assertEqual(self.manifest(first)["argv"], expected)
+        self.assertEqual(self.manifest(second)["argv"], expected)
+
+    def test_role_run_refuses_direct_subprocess(self):
+        def probe_host(drifter):
+            drifter._user_exists("myapp")
+
+        with unittest.mock.patch.object(driftify.Driftify, "_webapp_users", probe_host):
+            with self.assertRaisesRegex(AssertionError,
+                                        r"subprocess\.run directly: \['id', 'myapp'\]"):
+                self.role_run()
+
     def test_role_avoids_forbidden_patterns(self):
         for target in self.TARGETS:
             with self.subTest(os=target):
                 run = self.role_run(os_pair=target)
                 self.assertEqual(run.code, 0, run.stdout)
                 self.assertEqual(self._forbidden_hits(run), [])
-        # The check itself finds a planted corner case.
-        planted = run._replace(argv=run.argv + [["systemctl", "mask", "tmp.mount"]])
-        self.assertIn("masks", {item for item, _p, _w in self._forbidden_hits(planted)})
+        # The check itself finds a planted corner case in each collector.
+        unit = run.root / "usr/lib/systemd/system/planted.service"
+        unit.parent.mkdir(parents=True)
+        unit.write_text("[Unit]\nDescription=planted\n[Service]\nExecStart=/bin/true\n")
+        planted = run._replace(argv=run.argv + [["systemctl", "mask", "tmp.mount"],
+                                                ["gcc", "-o", "/usr/local/bin/x", "x.c"]])
+        hits = {(item, where) for item, _p, where, _t in self._forbidden_hits(planted)}
+        argv_n = len(run.argv)
+        for expected in (("masks", f"argv {argv_n}"),
+                         ("compiled binaries", f"argv0 {argv_n + 1}"),
+                         ("writes under /usr outside /usr/local", "path"),
+                         ("units configured to fail",
+                          "/usr/lib/systemd/system/planted.service:4")):
+            self.assertIn(expected, hits)
 
     def test_el8_refusal(self):
         argv = ["driftify.py", "--profile", "webapp", "--dry-run"]
