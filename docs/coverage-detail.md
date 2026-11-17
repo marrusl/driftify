@@ -59,3 +59,16 @@ App users/groups, sudoers rules, SSH keys, subuid/subgid.
 ## secrets
 
 Fake AWS keys, PEM keys, DB connection strings, API tokens.
+
+## Role profiles
+
+### webapp
+
+| Item | Expected outcome | Evidence |
+|---|---|---|
+| rpm: EPEL from `EPEL_URLS[os_major]` on RHEL; nothing extra on Fedora | Clean: repo-enabling narration and its `dnf install` | measured (RHEL 10) |
+| rpm: `_try_install` per group: `["nginx"]`, `["postgresql"]`, the admin tools, `["certbot", "python3-certbot-nginx"]`, `["htop"]`, each followed by `rpm -q` per package | Clean: packages in one `dnf install` | measured |
+| rpm: no RPM Fusion, no ghost package, no module stream, no version lock, no mixed arch | n/a | |
+| users: `/etc/sysusers.d/myapp.conf` (0644): `u myapp - "myapp web application" /var/lib/myapp`, then `systemd-sysusers /etc/sysusers.d/myapp.conf` | Clean: the file in the config tree. The account is not in `inspectah-users.toml` or `.ks` | code |
+| users: login user `deploy`, UID 1100, created with `useradd -m -u 1100 -s /bin/bash deploy` when `id deploy` fails, with `~/.ssh/authorized_keys` (0600, `.ssh` 0700, both `chown deploy:deploy`) holding an obviously fake public key, in the same style as the ladder's `appuser` key | Clean: `inspectah-users.toml` and `.ks` | measured (users render there, not in the Containerfile) |
+| users: `/etc/sudoers.d/deploy` (0440): `deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp, /usr/sbin/nginx -s reload` | Clean: config tree | measured |

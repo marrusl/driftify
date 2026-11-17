@@ -3582,7 +3582,9 @@ class TestWebappRole(RoleRunTestCase):
             "profile": "webapp", "os_id": "centos", "os_major": 9, "kind": "role"}))
         self._forbid_ladder()
         d = driftify.Driftify("webapp", dry_run=False, skip_sections=[], yes=True)
-        code, out, err = self._run(d.run)
+        # A real run outside role_run would install and create accounts on this host.
+        with unittest.mock.patch.object(driftify.Driftify, "_run_role"):
+            code, out, err = self._run(d.run)
         self.assertIsNone(code, err)
         self.assertIn(f"Existing stamp file at {driftify.STAMP_PATH} will be overwritten", out)
         loaded = json.loads(driftify.STAMP_PATH.read_text())
@@ -3637,9 +3639,12 @@ class TestWebappRole(RoleRunTestCase):
             drifter.run_cmd(["openssl", "genpkey", "-out", f"{tmp}/key.pem"], check=False)
             shutil.rmtree(tmp)
 
+        # Only the patched step runs, so the argv holds nothing else.
+        others = [section for section, _step in driftify.Driftify(
+            "webapp", dry_run=True, skip_sections=[])._role_steps() if section != "config"]
         with unittest.mock.patch.object(driftify.Driftify, "_webapp_config", make_tmpdir):
-            first = self.role_run()
-            second = self.role_run(root=first.root)
+            first = self.role_run(skip=others)
+            second = self.role_run(root=first.root, skip=others)
         self.assertEqual(len(first.tmpdirs), 1)
         self.assertEqual(len(second.tmpdirs), 1)
         self.assertNotEqual(first.tmpdirs, second.tmpdirs)
@@ -3691,3 +3696,93 @@ class TestWebappRole(RoleRunTestCase):
                 unittest.mock.patch.object(driftify.Driftify, "_run_role", create=True):
             code, _out, err = self._run(driftify.main)
         self.assertIsNone(code, err)
+
+    def _install_groups(self):
+        """The webapp rpm step's _try_install groups, in order."""
+        base = driftify.WEBAPP_PACKAGES["base"]
+        return [["nginx"], ["postgresql"],
+                [name for name in base if name not in ("nginx", "postgresql")],
+                ["certbot", "python3-certbot-nginx"], ["htop"]]
+
+    def test_rpm_installs_groups_in_order(self):
+        groups = self._install_groups()
+        self.assertEqual(len(groups[2]), 11)
+        for target in self.TARGETS:
+            with self.subTest(os=target):
+                os_id, major = target
+                run = self.role_run(os_pair=target)
+                self.assertEqual(run.code, 0, run.stdout)
+                installs = [cmd for cmd in run.argv if cmd[:3] == ["dnf", "install", "-y"]]
+                if os_id == "fedora":
+                    self.assertFalse(any(url in cmd for cmd in run.argv
+                                         for url in driftify.EPEL_URLS.values()))
+                else:
+                    self.assertEqual(installs[0],
+                                     ["dnf", "install", "-y", driftify.EPEL_URLS[major]])
+                    installs = installs[1:]
+                names = [[a for a in cmd[3:] if not a.startswith("-")] for cmd in installs]
+                self.assertEqual(names, groups)
+                for cmd, group in zip(installs, groups):
+                    at = run.calls.index(("cmd", cmd))
+                    self.assertEqual(run.calls[at + 1:at + 1 + len(group)],
+                                     [("probe", ["rpm", "-q", name]) for name in group])
+                    self.assertNotEqual(run.calls[at + 1 + len(group)][1][:2], ["rpm", "-q"])
+
+    def test_missing_htop_recorded_skipped(self):
+        run = self.role_run(probe={"rpm -q htop": (1, "")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn("skipped: package htop", run.stdout)
+        self.assertIn(("rpm", "skipped", "package htop"), run.drifter._role_log)
+        self.assertIn(("rpm", "planted", "package nginx"), run.drifter._role_log)
+
+    def test_missing_nginx_aborts(self):
+        run = self.role_run(probe={"rpm -q nginx": (1, "")})
+        self.assertEqual(run.code, 1, run.stdout)
+        self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+        self.assertIn("package nginx: proof failed", run.stdout)
+        self.assertIn("driftify stopped (webapp profile, ", run.stdout)
+        self.assertNotIn("PermitRootLogin", run.stdout)
+        self.assertEqual(run.drifter._role_log, [])
+        self.assertNotIn(["rpm", "-q", "postgresql"], run.probes)
+
+        # A later critical package: the summary lists what was recorded before it.
+        run = self.role_run(probe={"rpm -q openssl": (1, "")})
+        self.assertEqual(run.code, 1, run.stdout)
+        self.assertIn("package openssl: proof failed", run.stdout)
+        for line in ("planted: package nginx", "planted: package postgresql",
+                     "planted: package policycoreutils-python-utils"):
+            self.assertIn(line, run.stdout)
+        self.assertNotIn("PermitRootLogin", run.stdout)
+
+    def test_no_epel_records_extras_skipped(self):
+        extras = driftify.WEBAPP_PACKAGES["extra"]
+        run = self.role_run(
+            cmd_rc={"dnf install -y https://dl.fedoraproject.org": 1},
+            probe={f"rpm -q {name}": (1, "") for name in extras})
+        self.assertEqual(run.code, 0, run.stdout)
+        for name in extras:
+            self.assertIn(("rpm", "skipped", f"package {name}"), run.drifter._role_log)
+            self.assertIn(f"skipped: package {name}", run.stdout)
+
+    def test_users_content(self):
+        run = self.role_run()
+        self.assertEqual(run.code, 0, run.stdout)
+
+        def file_and_mode(rel):
+            path = run.root / rel
+            return path.read_text(), oct(stat.S_IMODE(path.stat().st_mode))
+
+        self.assertEqual(file_and_mode("etc/sysusers.d/myapp.conf"),
+                         ('u myapp - "myapp web application" /var/lib/myapp\n', "0o644"))
+        self.assertEqual(file_and_mode("etc/sudoers.d/deploy"),
+                         ("deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp, "
+                          "/usr/sbin/nginx -s reload\n", "0o440"))
+        self.assertEqual(file_and_mode("home/deploy/.ssh/authorized_keys"),
+                         ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5DRIFTIFYFAKEKEY0000EXAMPLEONLY "
+                          "deploy@webapp\n", "0o600"))
+        for argv in (["systemd-sysusers", "/etc/sysusers.d/myapp.conf"],
+                     ["useradd", "-m", "-u", "1100", "-s", "/bin/bash", "deploy"],
+                     ["chmod", "0700", "/home/deploy/.ssh"],
+                     ["chown", "deploy:deploy", "/home/deploy/.ssh",
+                      "/home/deploy/.ssh/authorized_keys"]):
+            self.assertIn(argv, run.argv)

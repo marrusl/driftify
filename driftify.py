@@ -4492,6 +4492,19 @@ domain=INTERNAL
         self._write_managed_text(path, content, mode=mode)
         self._role_prove(section, text, lambda: self._path_exists(path))
 
+    def _role_install(self, section: str, names: list, critical=()) -> None:
+        """Install *names* as one group, then prove each with `rpm -q`.
+
+        The install's exit code is not used: under --skip-broken a transaction
+        can exit 0 with names missing.  A missing name in *critical* aborts;
+        any other is recorded skipped.
+        """
+        self._try_install(names, label=names[0])
+        for name in names:
+            self._role_prove(section, f"package {name}",
+                             lambda name=name: self._probe(["rpm", "-q", name])[0] == 0,
+                             on_fail="abort" if name in critical else "skip")
+
     def _probe(self, argv: list) -> tuple:
         """Run a read-only proof command silently; return (returncode, stdout)."""
         try:
@@ -4559,11 +4572,54 @@ domain=INTERNAL
 
     def _webapp_rpm(self) -> None:
         """Enable EPEL (RHEL), install nginx, PostgreSQL client, certbot and admin tools"""
-        pass
+        if not self._is_fedora():
+            # No proof of its own: the extras' rpm -q proofs show whether it worked.
+            self.run_cmd(["dnf", "install", "-y", EPEL_URLS[self.os_major]], check=False)
+        base = WEBAPP_PACKAGES["base"]
+        critical = ("nginx", "openssl", "policycoreutils-python-utils")
+        self._role_install("rpm", ["nginx"], critical)
+        self._role_install("rpm", ["postgresql"], critical)
+        self._role_install("rpm", [name for name in base if name not in ("nginx", "postgresql")],
+                           critical)
+        self._role_install("rpm", ["certbot", "python3-certbot-nginx"], critical)
+        self._role_install("rpm", ["htop"], critical)
 
     def _webapp_users(self) -> None:
         """Create the myapp service account from a sysusers.d file and a deploy login user with sudo rights for app restarts"""
-        pass
+        sysusers = "/etc/sysusers.d/myapp.conf"
+        self._role_write("users", sysusers, sysusers,
+                         'u myapp - "myapp web application" /var/lib/myapp\n')
+        # A dry run probes nothing and takes every account as absent.
+        if self.dry_run or self._probe(["id", "myapp"])[0] != 0:
+            self._role_cmd("users", "myapp account from sysusers",
+                           ["systemd-sysusers", sysusers])
+        self._role_prove("users", "myapp account (id myapp)",
+                         lambda: self._probe(["id", "myapp"])[0] == 0)
+        self._role_prove("users", "myapp group (getent group myapp)",
+                         lambda: self._probe(["getent", "group", "myapp"])[0] == 0)
+
+        if self.dry_run or self._probe(["id", "deploy"])[0] != 0:
+            self._role_cmd("users", "deploy account",
+                           ["useradd", "-m", "-u", "1100", "-s", "/bin/bash", "deploy"])
+        self._role_prove("users", "deploy account (id deploy)",
+                         lambda: self._probe(["id", "deploy"])[0] == 0)
+
+        ssh_dir = "/home/deploy/.ssh"
+        keys = f"{ssh_dir}/authorized_keys"
+        self._ensure_dir(Path(ssh_dir))
+        self._role_cmd("users", f"{ssh_dir} mode 0700", ["chmod", "0700", ssh_dir])
+        self._role_write("users", keys, keys,
+                         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5DRIFTIFYFAKEKEY0000EXAMPLEONLY"
+                         " deploy@webapp\n",
+                         mode=0o600)
+        self._role_cmd("users", f"{ssh_dir} owner deploy",
+                       ["chown", "deploy:deploy", ssh_dir, keys])
+
+        sudoers = "/etc/sudoers.d/deploy"
+        self._role_write("users", sudoers, sudoers,
+                         "deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp,"
+                         " /usr/sbin/nginx -s reload\n",
+                         mode=0o440)
 
     def _webapp_config(self) -> None:
         """Configure nginx with TLS in front of the app, app settings, sshd hardening, chrony, journald, logrotate and limits"""
