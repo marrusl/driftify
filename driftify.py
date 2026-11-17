@@ -10,9 +10,12 @@ import io
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +74,10 @@ WEBAPP_PACKAGES = {
 # The sshd drop-in the webapp config step writes.  The role summary warns
 # about PermitRootLogin only once this file is recorded planted.
 WEBAPP_SSHD_HARDENING = "/etc/ssh/sshd_config.d/00-hardening.conf"
+
+# The webapp TLS pair: nginx's myapp.conf names both, the TLS helper writes them.
+WEBAPP_TLS_KEY = "/etc/pki/tls/private/myapp.key"
+WEBAPP_TLS_CERT = "/etc/pki/tls/certs/myapp.crt"
 
 # Section names as the ladder's "Skipping <name> section" lines print them.
 SECTION_SKIP_NAMES = {
@@ -4623,7 +4630,157 @@ domain=INTERNAL
 
     def _webapp_config(self) -> None:
         """Configure nginx with TLS in front of the app, app settings, sshd hardening, chrony, journald, logrotate and limits"""
-        pass
+        def nginx_present(item):
+            return self._role_prereq("config", item,
+                                     lambda: self._probe(["rpm", "-q", "nginx"])[0] == 0,
+                                     "nginx package absent (rpm skipped)")
+
+        def prove_file(path):
+            self._role_prove("config", path, lambda: self._path_exists(path))
+
+        nginx_conf = "/etc/nginx/nginx.conf"
+        if nginx_present(f"{nginx_conf} worker_connections not set"):
+            self._apply_directives(nginx_conf,
+                                   {"worker_connections": "    worker_connections 4096;"})
+            prove_file(nginx_conf)
+
+        site = "/etc/nginx/conf.d/myapp.conf"
+        if nginx_present(f"{site} not written"):
+            self._role_write("config", site, site, f"""\
+server {{
+    listen 80;
+    listen [::]:80;
+    server_name myapp.internal;
+    return 301 https://$host$request_uri;
+}}
+
+server {{
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name myapp.internal;
+
+    ssl_certificate {WEBAPP_TLS_CERT};
+    ssl_certificate_key {WEBAPP_TLS_KEY};
+
+    client_max_body_size 20m;
+
+    location /static/ {{
+        alias /srv/www/myapp/static/;
+    }}
+
+    location / {{
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }}
+}}
+""")
+
+        self._webapp_tls_pair()
+
+        settings = "/etc/myapp/settings.toml"
+        self._role_write("config", settings, settings,
+                         'bind = "127.0.0.1:8000"\n'
+                         "workers = 4\n"
+                         'static_path = "/srv/www/myapp/static"\n'
+                         'log_level = "info"\n')
+
+        app_env = "/etc/myapp/app.env"
+        self._role_write("config", app_env, app_env,
+                         "DATABASE_HOST=db.internal\n"
+                         "DATABASE_USER=myapp\n"
+                         "DATABASE_PASSWORD=driftify-fake-db-password\n"
+                         "CACHE_URL=redis://cache.internal:6379/0\n",
+                         mode=0o640)
+        group_item = "app.env group not set"
+        if (self._role_prereq("config", group_item,
+                              lambda: self._probe(["id", "myapp"])[0] == 0,
+                              "myapp account absent (users skipped)")
+                and self._role_prereq("config", group_item,
+                                      lambda: self._probe(["getent", "group", "myapp"])[0] == 0,
+                                      "myapp group absent (users skipped)")):
+            self._role_cmd("config", "app.env group myapp", ["chgrp", "myapp", app_env])
+
+        # PasswordAuthentication is left alone: on a VM reached by password it
+        # would lock the user out at the next sshd restart.
+        self._role_write("config", WEBAPP_SSHD_HARDENING, WEBAPP_SSHD_HARDENING,
+                         "PermitRootLogin no\n"
+                         "MaxAuthTries 3\n"
+                         "ClientAliveInterval 300\n"
+                         "X11Forwarding no\n",
+                         mode=SSHD_DROPIN_MODE)
+
+        chrony = "/etc/chrony.conf"
+        self._append_managed_block(chrony, "webapp",
+                                   "server ntp1.internal iburst\nserver ntp2.internal iburst",
+                                   create_if_missing=False)
+        prove_file(chrony)
+
+        journald = "/etc/systemd/journald.conf.d/50-myapp.conf"
+        self._role_write("config", journald, journald, "[Journal]\nSystemMaxUse=500M\n")
+
+        logrotate = "/etc/logrotate.d/myapp"
+        self._role_write("config", logrotate, logrotate, """\
+/var/log/myapp/*.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+}
+""")
+
+        limits = "/etc/security/limits.d/90-myapp.conf"
+        self._role_write("config", limits, limits,
+                         "myapp soft nofile 65535\nmyapp hard nofile 65535\n")
+
+        dropin = "/etc/systemd/system/nginx.service.d/override.conf"
+        if nginx_present(f"{dropin} not written"):
+            self._role_write("config", dropin, dropin, "[Service]\nLimitNOFILE=65535\n")
+
+    def _webapp_tls_pair(self) -> None:
+        """Write the self-signed TLS pair nginx serves: keep, complete or generate it.
+
+        Both files present: keep them.  Key only: sign a new certificate from
+        it.  Otherwise: generate a new pair and write the key first.
+        """
+        key, cert = WEBAPP_TLS_KEY, WEBAPP_TLS_CERT
+        if not self._role_prereq("config", "TLS pair not generated",
+                                 lambda: self._probe(["rpm", "-q", "openssl"])[0] == 0,
+                                 "openssl package absent (rpm skipped)"):
+            return
+        if self.dry_run:
+            _dry(f"generate TLS pair {key} and {cert}")
+            return
+
+        have_key, have_cert = self._path_exists(key), self._path_exists(cert)
+        if have_key and have_cert:
+            for path in (key, cert):
+                self._role_prove("config", path, lambda path=path: self._path_exists(path))
+            return
+
+        subject = f"/CN={socket.gethostname()}"
+        tmp = tempfile.mkdtemp(prefix="driftify-tls-")
+        try:
+            if have_key:
+                self._role_cmd("config", f"TLS certificate signed from {key}",
+                               ["openssl", "req", "-new", "-x509", "-key", key,
+                                "-days", "365", "-subj", subject,
+                                "-out", f"{tmp}/myapp.crt"])
+                self._role_prove("config", key, lambda: self._path_exists(key))
+            else:
+                self._role_cmd("config", "TLS pair generated",
+                               ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                                "-days", "365", "-subj", subject,
+                                "-keyout", f"{tmp}/myapp.key", "-out", f"{tmp}/myapp.crt"])
+                with open(f"{tmp}/myapp.key") as fh:
+                    self._role_write("config", key, key, fh.read(), mode=0o600)
+            with open(f"{tmp}/myapp.crt") as fh:
+                self._role_write("config", cert, cert, fh.read(), mode=0o644)
+        finally:
+            shutil.rmtree(tmp)
 
     def _webapp_network(self) -> None:
         """Open http and https in firewalld and add backend hosts to /etc/hosts"""

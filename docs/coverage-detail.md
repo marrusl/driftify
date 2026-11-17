@@ -72,3 +72,14 @@ Fake AWS keys, PEM keys, DB connection strings, API tokens.
 | users: `/etc/sysusers.d/myapp.conf` (0644): `u myapp - "myapp web application" /var/lib/myapp`, then `systemd-sysusers /etc/sysusers.d/myapp.conf` | Clean: the file in the config tree. The account is not in `inspectah-users.toml` or `.ks` | code |
 | users: login user `deploy`, UID 1100, created with `useradd -m -u 1100 -s /bin/bash deploy` when `id deploy` fails, with `~/.ssh/authorized_keys` (0600, `.ssh` 0700, both `chown deploy:deploy`) holding an obviously fake public key, in the same style as the ladder's `appuser` key | Clean: `inspectah-users.toml` and `.ks` | measured (users render there, not in the Containerfile) |
 | users: `/etc/sudoers.d/deploy` (0440): `deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp, /usr/sbin/nginx -s reload` | Clean: config tree | measured |
+| config: `/etc/nginx/nginx.conf`: `worker_connections 4096;` via `_apply_directives` | Clean: modified RPM config in the config tree | measured |
+| config: `/etc/nginx/conf.d/myapp.conf`: redirect 80 to 443; TLS server on 443 using the cert and key below; `client_max_body_size 20m`; `location /static/` from `/srv/www/myapp/static`; `location /` proxied to `http://127.0.0.1:8000` | Clean: config tree | measured |
+| config: self-signed pair from `_webapp_tls_pair()`: `/etc/pki/tls/certs/myapp.crt` (0644), `/etc/pki/tls/private/myapp.key` (0600). Both present: kept. Key only: a new certificate signed from it. Otherwise: a new pair, key written first | Both redacted inline in `secrets-review.md` (privatekey and certificate patterns). No Containerfile marker | measured |
+| config: `/etc/myapp/settings.toml`: bind address, worker count, static path, log level | Clean: config tree | measured |
+| config: `/etc/myapp/app.env` (0640, then `chgrp myapp`): `DATABASE_HOST=db.internal`, `DATABASE_USER=myapp`, `DATABASE_PASSWORD=<fake>`, `CACHE_URL=redis://cache.internal:6379/0` | `DATABASE_PASSWORD` redacted in `secrets-review.md` | measured (the `password` pattern on similar lines) |
+| config: `/etc/ssh/sshd_config.d/00-hardening.conf` (0600): `PermitRootLogin no`, `MaxAuthTries 3`, `ClientAliveInterval 300`, `X11Forwarding no`; no `PasswordAuthentication` | Clean: config tree | measured |
+| config: `/etc/chrony.conf`: managed block with two internal NTP servers | Clean: modified RPM config | measured |
+| config: `/etc/systemd/journald.conf.d/50-myapp.conf`: `SystemMaxUse=500M` | Clean: config tree | measured |
+| config: `/etc/logrotate.d/myapp`: daily, keep 14, for `/var/log/myapp/*.log` | Clean: config tree | measured |
+| config: `/etc/security/limits.d/90-myapp.conf`: `myapp soft/hard nofile 65535` | Clean: config tree | measured |
+| config: `/etc/systemd/system/nginx.service.d/override.conf`: `[Service] LimitNOFILE=65535` | Clean: drop-ins `COPY` | measured |

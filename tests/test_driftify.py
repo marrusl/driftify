@@ -3786,3 +3786,143 @@ class TestWebappRole(RoleRunTestCase):
                      ["chown", "deploy:deploy", "/home/deploy/.ssh",
                       "/home/deploy/.ssh/authorized_keys"]):
             self.assertIn(argv, run.argv)
+
+    def _file_and_mode(self, run, rel):
+        path = run.root / rel
+        return path.read_text(), oct(stat.S_IMODE(path.stat().st_mode))
+
+    def test_config_content(self):
+        run = self.role_run()
+        self.assertEqual(run.code, 0, run.stdout)
+
+        site, _mode = self._file_and_mode(run, "etc/nginx/conf.d/myapp.conf")
+        for text in ("proxy_pass http://127.0.0.1:8000",
+                     "ssl_certificate /etc/pki/tls/certs/myapp.crt",
+                     "ssl_certificate_key /etc/pki/tls/private/myapp.key",
+                     "client_max_body_size 20m", "return 301 https://",
+                     "location /static/", "/srv/www/myapp/static"):
+            self.assertIn(text, site)
+        nginx_conf, _mode = self._file_and_mode(run, "etc/nginx/nginx.conf")
+        self.assertIn("worker_connections 4096;", nginx_conf)
+        self.assertNotIn("1024", nginx_conf)
+
+        self.assertEqual(self._file_and_mode(run, "etc/myapp/app.env"),
+                         ("DATABASE_HOST=db.internal\n"
+                          "DATABASE_USER=myapp\n"
+                          "DATABASE_PASSWORD=driftify-fake-db-password\n"
+                          "CACHE_URL=redis://cache.internal:6379/0\n", "0o640"))
+        self.assertIn(["chgrp", "myapp", "/etc/myapp/app.env"], run.argv)
+        settings, _mode = self._file_and_mode(run, "etc/myapp/settings.toml")
+        for key in ("bind", "workers", "static_path", "log_level"):
+            self.assertIn(f"{key} = ", settings)
+
+        hardening, mode = self._file_and_mode(
+            run, driftify.WEBAPP_SSHD_HARDENING.lstrip("/"))
+        self.assertEqual(mode, "0o600")
+        for line in ("PermitRootLogin no", "MaxAuthTries 3", "ClientAliveInterval 300",
+                     "X11Forwarding no"):
+            self.assertIn(line + "\n", hardening)
+        self.assertNotIn("PasswordAuthentication", hardening)
+        self.assertIn("PermitRootLogin no was written to "
+                      "/etc/ssh/sshd_config.d/00-hardening.conf.", run.stdout)
+
+        chrony, _mode = self._file_and_mode(run, "etc/chrony.conf")
+        block = re.search(r"# BEGIN DRIFTIFY webapp\n(.*)# END DRIFTIFY webapp\n",
+                          chrony, re.S)
+        self.assertIsNotNone(block, chrony)
+        self.assertEqual(len(re.findall(r"(?m)^server \S+ iburst$", block.group(1))), 2)
+
+        for rel, lines in (
+                ("etc/systemd/journald.conf.d/50-myapp.conf", ["[Journal]", "SystemMaxUse=500M"]),
+                ("etc/logrotate.d/myapp", ["/var/log/myapp/*.log {", "daily", "rotate 14"]),
+                ("etc/security/limits.d/90-myapp.conf",
+                 ["myapp soft nofile 65535", "myapp hard nofile 65535"]),
+                ("etc/systemd/system/nginx.service.d/override.conf",
+                 ["[Service]", "LimitNOFILE=65535"])):
+            text, _mode = self._file_and_mode(run, rel)
+            stripped = [line.strip() for line in text.splitlines()]
+            for line in lines:
+                self.assertIn(line, stripped, rel)
+
+        self.assertEqual(self._file_and_mode(run, "etc/pki/tls/private/myapp.key"),
+                         (ROLE_RUN_KEY_PEM, "0o600"))
+        self.assertEqual(self._file_and_mode(run, "etc/pki/tls/certs/myapp.crt"),
+                         (ROLE_RUN_CERT_PEM, "0o644"))
+        openssl = [cmd for cmd in self.manifest(run)["argv"] if cmd[0] == "openssl"]
+        self.assertEqual(openssl, [[
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
+            "-subj", f"/CN={ROLE_RUN_HOSTNAME}",
+            "-keyout", "<tmp>/myapp.key", "-out", "<tmp>/myapp.crt"]])
+        self.assertEqual(len(run.tmpdirs), 1)
+        self.assertFalse(Path(run.tmpdirs[0]).exists())
+
+    def _drop_cert(self, run):
+        """Remove the run's certificate; return the key's sha256."""
+        (run.root / "etc/pki/tls/certs/myapp.crt").unlink()
+        return hashlib.sha256((run.root / "etc/pki/tls/private/myapp.key").read_bytes()).hexdigest()
+
+    def test_tls_cert_from_existing_key(self):
+        first = self.role_run()
+        self.assertEqual(first.code, 0, first.stdout)
+        key_hash = self._drop_cert(first)
+        run = self.role_run(root=first.root)
+        self.assertEqual(run.code, 0, run.stdout)
+        openssl = [cmd for cmd in self.manifest(run)["argv"] if cmd[0] == "openssl"]
+        self.assertEqual(openssl, [[
+            "openssl", "req", "-new", "-x509", "-key", "/etc/pki/tls/private/myapp.key",
+            "-days", "365", "-subj", f"/CN={ROLE_RUN_HOSTNAME}", "-out", "<tmp>/myapp.crt"]])
+        self.assertEqual(
+            hashlib.sha256((run.root / "etc/pki/tls/private/myapp.key").read_bytes()).hexdigest(),
+            key_hash)
+        self.assertEqual(self._file_and_mode(run, "etc/pki/tls/certs/myapp.crt"),
+                         (ROLE_RUN_CERT_PEM, "0o644"))
+
+    def test_tls_pair_kept(self):
+        first = self.role_run()
+        self.assertEqual(first.code, 0, first.stdout)
+        before = self.manifest(first)["files"]
+        run = self.role_run(root=first.root)
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] == "openssl"])
+        self.assertEqual(run.tmpdirs, [])
+        self.assertEqual(self.manifest(run)["files"], before)
+        for path in ("/etc/pki/tls/private/myapp.key", "/etc/pki/tls/certs/myapp.crt"):
+            self.assertIn(("config", "planted", path), run.drifter._role_log)
+
+    # Checked before role_run: inside a run shutil.which reports every tool present.
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is not on PATH")
+    def test_tls_real_openssl_pair_matches(self):
+        first = self.role_run(run_openssl=True)
+        self.assertEqual(first.code, 0, first.stdout)
+        key_hash = self._drop_cert(first)
+        run = self.role_run(root=first.root, run_openssl=True)
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn(["openssl", "req", "-new", "-x509", "-key",
+                       "/etc/pki/tls/private/myapp.key"],
+                      [cmd[:6] for cmd in run.argv])
+        key = run.root / "etc/pki/tls/private/myapp.key"
+        cert = run.root / "etc/pki/tls/certs/myapp.crt"
+        self.assertEqual(hashlib.sha256(key.read_bytes()).hexdigest(), key_hash)
+
+        def openssl(*args):
+            return subprocess.run(["openssl", *args], capture_output=True, text=True,
+                                  check=True).stdout
+
+        self.assertEqual(openssl("x509", "-in", str(cert), "-pubkey", "-noout"),
+                         openssl("pkey", "-in", str(key), "-pubout"))
+
+    def test_app_env_group_skipped_without_myapp(self):
+        run = self.role_run(skip=("users",), probe={"id myapp": (1, "")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] == "chgrp"])
+        self.assertIn("skipped: app.env group not set: myapp account absent (users skipped)",
+                      run.stdout)
+
+    def test_app_env_group_skipped_without_myapp_group(self):
+        run = self.role_run(skip=("users",), probe={
+            "id myapp": (0, "uid=990(myapp) gid=990(myapp) groups=990(myapp)"),
+            "getent group myapp": (2, "")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] == "chgrp"])
+        self.assertIn("skipped: app.env group not set: myapp group absent (users skipped)",
+                      run.stdout)
