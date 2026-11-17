@@ -43,6 +43,7 @@ sudo ./driftify.py -y                       # skip confirmation prompt
 sudo ./driftify.py -q                       # quiet output
 sudo ./driftify.py --profile minimal        # CI-friendly, fast
 sudo ./driftify.py --profile kitchen-sink   # everything
+sudo ./driftify.py --profile webapp         # a typical web application server (role)
 sudo ./driftify.py --skip-nonrpm            # standard minus non-RPM software
 sudo ./driftify.py --dry-run                # preview without changes
 sudo ./driftify.py --run-inspectah             # apply drift then run inspectah
@@ -56,7 +57,7 @@ Run driftify on a throwaway VM. Reverting the VM snapshot is how you get a clean
 
 | Flag | Description |
 |------|-------------|
-| `--profile PROFILE` | `minimal`, `standard` (default), or `kitchen-sink` |
+| `--profile PROFILE` | Ladder: `minimal`, `standard` (default), or `kitchen-sink`. Role: `webapp` |
 | `--skip-SECTION` | Skip a section (e.g. `--skip-rpm`, `--skip-services`, `--skip-nonrpm`) |
 | `--dry-run` | Print commands without executing them |
 | `-y`, `--yes` | Skip interactive confirmation prompt |
@@ -96,6 +97,27 @@ Generate fleet topology fixture directories for testing `inspectah architect`.
 | **kitchen-sink** | Everything: dev tools, compiled binaries, complex configs, edge cases. Exercises inspectah's deep-scan paths. | ~5-10 min |
 
 Profiles are cumulative: `standard` includes everything in `minimal`, and `kitchen-sink` includes everything in `standard`.
+
+### Role profiles
+
+The profiles above form a ladder of corner cases: each one plants more of what inspectah has to handle. A role profile instead sets up one typical kind of host the way an administrator would, so a plain `sudo inspectah scan` of it shows what a typical migration looks like rather than every corner case.
+
+| Role | What it does |
+|------|-------------|
+| **webapp** | A typical web application server: nginx with a self-signed TLS pair in front of a gunicorn Flask app under `/opt/myapp`, a `myapp` service account from `sysusers.d`, a `deploy` login user with a narrow sudo rule, certbot's renewal timer, firewalld, sysctl and tuned settings, an SELinux boolean and file label, and two cron jobs. |
+
+- **Not cumulative.** A role shares no steps with the ladder and does not include any ladder profile.
+- **Not part of the fleet test.** `run-fleet-test.sh` runs the ladder only.
+- **One profile per host.** A role run refuses a host stamped by a different profile, and a ladder run refuses a host stamped by a role. Rerunning the same role on the same host is fine and changes nothing that is already in place.
+- **Targets.** RHEL 9, RHEL 10, CentOS Stream 9 and 10, and Fedora. A role refuses EL8.
+- **Proved, not assumed.** Each step checks its result on the host (for example `rpm -q`, `id`, `systemctl is-enabled`, the app's `/health` route) and stops the run with the reason when a required item did not take. The summary lists every item as planted or skipped.
+
+`webapp` assumes a fresh install with firewalld running, and two tools it does not install:
+
+- `curl`, which the `myapp` health check calls.
+- `chrony`, whose `/etc/chrony.conf` the config step edits but does not create.
+
+The expected inspectah outcome of every `webapp` item is in [docs/coverage-detail.md](docs/coverage-detail.md#role-profiles).
 
 ## Coverage map
 

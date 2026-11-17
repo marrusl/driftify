@@ -62,7 +62,19 @@ Fake AWS keys, PEM keys, DB connection strings, API tokens.
 
 ## Role profiles
 
+A role profile sets up one typical kind of host, so a plain `sudo inspectah scan` shows a typical migration. Every item in a role passes this test; every answer must be yes:
+
+1. **Would an administrator setting up this role do it?** Name the part of the host that uses it. "nginx reads it" is a yes; "inspectah should handle it" is a no.
+2. **Does a plain `sudo inspectah scan` see it?** It must sit inside the default scan roots and need no scan flags. One exception: the workload the role exists to run (for `webapp`, the app code and the static files it serves). A migration does not carry it and the operator ships it; its rows say "Not carried". A helper script or tool around the workload is not the workload.
+3. **Is its expected outcome written down?** The item's row goes into the role's table below in the same commit.
+4. **Does it stay within the role's operator-FIXME budget?** `webapp`'s budget is 2: `/etc/hosts` and the SELinux boolean. An item that would add one must replace one.
+5. **Is it the same on every target OS,** apart from where its package comes from?
+
+These are a no for any role: unit-state test cases (masks, `Also=` pairs, hand links to static units, socket and service splits, `.upholds`), at jobs, SysVinit scripts and xinetd, module streams, version locks, ghost packages, mixed-arch installs, writes under `/usr` outside `/usr/local`, compiled binaries, GRUB or kernel arguments, modules-load or modprobe files, custom SELinux modules, NFS or CIFS mounts, static NetworkManager connections, identity stacks (SSSD, IPA, Kerberos, winbind), and units configured to fail. They belong on the ladder. `ROLE_FORBIDDEN_PATTERNS` in `tests/test_driftify.py` encodes this list, and a change here changes that constant in the same commit.
+
 ### webapp
+
+Each row gives the outcome expected in the rendered Containerfile or the other export files. "Clean" means a plain instruction or a file in the carried config tree, with no FIXME, advisory, omission or warning. The modes and owners below are host facts: the export writes carried files at 0644 and a `COPY` makes them root-owned. `tests/fixtures/webapp-manifest-<os>.json` pins every file and command of a whole run per OS; a change to a planted item updates its row here in the same commit.
 
 | Item | Expected outcome | Evidence |
 |---|---|---|
@@ -100,3 +112,51 @@ Fake AWS keys, PEM keys, DB connection strings, API tokens.
 | services: `systemctl enable --now nginx myapp`, nginx proved enabled and active, myapp proved enabled and by `curl -sf http://127.0.0.1:8000/health` within 5 tries 1 s apart, abort on failure. A unit whose start prerequisite a skip flag removed (nginx: the TLS pair `myapp.conf` names; myapp: its account, venv or `app.env`) is enabled without `--now` and its start recorded skipped | Clean `enable` rows | measured |
 | services: `systemctl enable --now certbot-renew.timer` when `systemctl list-unit-files` names it (shipped by the certbot package), proved enabled and active; recorded skipped otherwise | Clean `enable` row | code |
 | services: no masks, no `Also=` pairs, no static units, no socket and service splits, no `.upholds`, no template instances, no SysVinit or xinetd | n/a | |
+
+#### Starting host
+
+Every count below assumes this host:
+
+- driftify has never run on it: no `/var/lib/driftify.stamp` and no `/etc/driftify.stamp`.
+- `/etc/hostname` is non-empty, and SELinux is enforcing.
+- A fresh install of the target OS from its standard installer or cloud image, registered (RHEL) with BaseOS and AppStream, with firewalld running, and nothing else changed except podman.
+- `curl` is installed: the `myapp` health check calls it, and the role does not install it.
+- `chrony` is installed: the config step edits `/etc/chrony.conf` and does not create it.
+- The driftify checkout and the inspectah binary sit outside inspectah's default scan roots (`/opt`, `/srv`, `/usr/local`, `/var/www`), for example under `/root`.
+- DHCP networking: no static NetworkManager connections, no `route-*` files, no non-default `ip rule` entries.
+- Network access to the distro repos, EPEL (RHEL) and PyPI, and a `podman login` to the registry that serves the bootc base image for the build.
+
+#### Host and version facts
+
+Four facts of the starting host and of inspectah's version enter the counts. Each is read from the export's `inspection-snapshot.json`:
+
+- **B** is 1 when the snapshot holds an included non-default SELinux boolean (`.selinux.boolean_overrides`), else 0. It stays 0 until inspectah reports persistently set booleans.
+- **P** is 1 when `python3` is not among `.rpm.packages_added` (arch suffix stripped), else 0. It adds inspectah's `python3 not found in RPM package list` warning.
+- **H** is 1 when `.meta.hostname` is non-empty, which inspectah reads from `/etc/hostname`. It is 1 on the starting host.
+- **R** is the length of `.network.static_routes`. inspectah counts every entry of `/etc/iproute2` as a static route file; `webapp` plants no route.
+
+#### Expected totals
+
+Rerun the acceptance check on RHEL 9, RHEL 10 and Fedora for each inspectah release that changes the renderer, and record the new totals, the inspectah version and the date in the table below. The check is the script in the design spec's "Acceptance on a real host" section (`docs/specs/proposed/2026-11-16-role-profiles-webapp-design.md`). A number that moves is classed, in the commit that records it, as a driftify bug, an inspectah change or a wrong expectation.
+
+Counts are for the rendered `Containerfile` unless stated.
+
+| Marker | Expected | RHEL 9 | RHEL 10 | Fedora |
+|---|---|---|---|---|
+| `^# FIXME:` lines | 1 + B | not yet measured | not yet measured | not yet measured |
+| Lines containing FIXME | 7 + B | not yet measured | not yet measured | not yet measured |
+| `^# Advisory:` | 0 | not yet measured | not yet measured | not yet measured |
+| `^# Omitted:` | 0 | not yet measured | not yet measured | not yet measured |
+| `^# WARNING:` | 1 + P | not yet measured | not yet measured | not yet measured |
+| `^RUN dnf module` | 0 | not yet measured | not yet measured | not yet measured |
+| Lines containing FIXME in `kickstart-suggestion.ks` | 2H + R | not yet measured | not yet measured | not yet measured |
+| `name = "myapp"` in `inspectah-users.toml` | 0 | not yet measured | not yet measured | not yet measured |
+| `name = "deploy"` in `inspectah-users.toml` | present | not yet measured | not yet measured | not yet measured |
+| `config/etc/sysusers.d/myapp.conf` in the export | present | not yet measured | not yet measured | not yet measured |
+| `secrets-review.md` | names the TLS key, the certificate and `DATABASE_PASSWORD` | not yet measured | not yet measured | not yet measured |
+| Files naming `driftify.stamp` in the export | none | not yet measured | not yet measured | not yet measured |
+| `podman build` of the export | succeeds | not yet measured | not yet measured | not yet measured |
+| B, P, H, R | | not yet measured | not yet measured | not yet measured |
+| `ConditionNeedsUpdate=/etc` in the built image (recorded, not gated) | | not yet measured | not yet measured | not yet measured |
+| inspectah version | | not yet measured | not yet measured | not yet measured |
+| Date | | not yet measured | not yet measured | not yet measured |

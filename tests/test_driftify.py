@@ -4162,3 +4162,68 @@ class TestWebappRole(RoleRunTestCase):
         self.assertFalse([cmd for cmd in run.argv if cmd[:2] == ["systemctl", "enable"]
                           and cmd[-1] == "nginx"])
         self.assertIn("skipped: nginx: nginx package absent (rpm skipped)", run.stdout)
+
+    # Spec test 4: one expected manifest per target OS.
+    MANIFEST_DIR = Path(__file__).parent / "fixtures"
+    REGEN_MANIFESTS_ENV = "DRIFTIFY_REGEN_MANIFESTS"
+
+    @staticmethod
+    def _manifest_json(manifest):
+        """Serialize a manifest with one file or argv entry per line, for diffs."""
+        def rows(entries):
+            return ",\n".join(f"    {json.dumps(entry)}" for entry in entries)
+        return (f'{{\n  "files": [\n{rows(manifest["files"])}\n  ],\n'
+                f'  "argv": [\n{rows(manifest["argv"])}\n  ]\n}}\n')
+
+    def test_recorded_run_manifest(self):
+        """A whole recorded run matches tests/fixtures/webapp-manifest-<os>.json.
+
+        Any change to a planted file's content or mode, a new or removed file,
+        or a changed command fails this, including a change inside a ladder
+        helper the role calls.  To regenerate after a deliberate change:
+
+            DRIFTIFY_REGEN_MANIFESTS=1 python3 -m unittest \\
+                tests.test_driftify.TestWebappRole.test_recorded_run_manifest
+
+        then read the diff, and update the webapp table in
+        docs/coverage-detail.md in the same commit.
+        """
+        regen = os.environ.get(self.REGEN_MANIFESTS_ENV) == "1"
+        for os_id, major in self.TARGETS:
+            with self.subTest(os=(os_id, major)):
+                run = self.role_run(os_pair=(os_id, major))
+                self.assertEqual(run.code, 0, run.stdout)
+                text = self._manifest_json(self.manifest(run))
+                fixture = self.MANIFEST_DIR / f"webapp-manifest-{os_id}{major}.json"
+                if regen:
+                    fixture.parent.mkdir(exist_ok=True)
+                    fixture.write_text(text)
+                    self.fail(f"regenerated {fixture}")
+                self.assertTrue(fixture.is_file(), f"{fixture} missing; see the docstring")
+                self.assertEqual(json.loads(text), json.loads(fixture.read_text()))
+
+    def test_content_and_idempotence(self):
+        run = self.role_run(os_pair=("rhel", 10))
+        self.assertEqual(run.code, 0, run.stdout)
+        site = (run.root / "etc/nginx/conf.d/myapp.conf").read_text()
+        for text in ("127.0.0.1:8000", driftify.WEBAPP_TLS_CERT, driftify.WEBAPP_TLS_KEY):
+            self.assertIn(text, site)
+        unit = (run.root / self.MYAPP_UNIT).read_text().splitlines()
+        self.assertIn("User=myapp", unit)
+        self.assertIn("StateDirectory=myapp", unit)
+        self.assertIn('u myapp - "myapp web application" /var/lib/myapp',
+                      (run.root / "etc/sysusers.d/myapp.conf").read_text().splitlines())
+        self.assertIn(["systemd-sysusers", "/etc/sysusers.d/myapp.conf"], run.argv)
+        mode = lambda rel: oct(stat.S_IMODE((run.root / rel).stat().st_mode))
+        self.assertEqual(mode("etc/myapp/app.env"), "0o640")
+        self.assertIn(["chgrp", "myapp", "/etc/myapp/app.env"], run.argv)
+        self.assertEqual(mode(driftify.WEBAPP_TLS_KEY.lstrip("/")), "0o600")
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] == "chown" and any(
+            arg.startswith(("/opt/myapp", "/srv/www")) for arg in cmd[1:])])
+
+        first = self.manifest(run)["files"]
+        again = self.role_run(os_pair=("rhel", 10), root=run.root)
+        self.assertEqual(again.code, 0, again.stdout)
+        self.assertEqual(self.manifest(again)["files"], first)
+        self.assertFalse([cmd for cmd in again.argv
+                          if cmd[0] in ("openssl", "useradd", "systemd-sysusers")])

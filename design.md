@@ -82,6 +82,33 @@ Everything. Multiple packages from every category, complex configs, edge cases, 
 
 Approximate time: **5–10 minutes** (depends on network speed and whether Go/Rust binaries are downloaded or compiled).
 
+## Role profiles
+
+The three profiles above are a ladder: each rung adds corner cases, because finding what inspectah mishandles is the point. A role profile answers a different question: what does a plain `sudo inspectah scan` of a typical host look like? `webapp` is the first role. It sets up a web application server the way an administrator would (nginx with TLS in front of a gunicorn app, a service account, a deploy user, certbot, firewalld, sysctl and tuned settings, an SELinux boolean and label, two cron jobs) and nothing a typical host would not have.
+
+### How a role runs
+
+- **Selection.** `ROLES = ("webapp",)` sits beside `PROFILES`, and `--profile` accepts both. `self.is_role` picks the path. Roles are not cumulative and never reach the ladder: under a role, `needs_profile()` raises, and no `drift_*` method is called.
+- **Steps.** `_run_role()` walks `_role_steps()`, an ordered list of `(section, method)` pairs: rpm, users, config, network, storage, nonrpm, kernel, selinux, scheduled, services. The order is a dependency order, ending with services so that units start only once their files, accounts and labels exist. `--skip-SECTION` skips a step with the ladder's skip line. `webapp` has no containers or secrets step; its two secrets (the TLS key and the database password) are part of its config.
+- **Proofs.** Every item is proved on the host before it is recorded `planted`: `rpm -q` per package, `id` and `getent` for accounts, the file's presence after a write, `systemctl is-enabled` and `is-active`, the app's `/health` route. A failed proof on an item the role cannot do without (nginx, openssl, the accounts, the venv, the files it writes) stops the run with the reason and leaves the stamp unfinished. Anything optional is recorded skipped with the reason. The summary prints every record.
+- **Filesystem access.** Role code touches the host only through `_write_managed_text`, `_append_managed_block`, `_apply_directives`, `_ensure_dir` and `_path_exists`, and sets modes and owners only through those helpers or `chmod`, `chown` and `chgrp` commands. That is what lets the test suite redirect a whole real run into a temp tree.
+- **Reruns.** A second run on the same host changes nothing already in place: no new account, no new TLS pair, every planted file unchanged. A run that stopped part way completes on the next run.
+- **Stamp.** The stamp's `kind` is `"role"`. A role run refuses a host stamped by any other profile, and a ladder run refuses a role-stamped host, so a role export never comes from a mixed host. A role refuses EL8.
+
+### What belongs in a role profile
+
+An item goes into a role only when all five answers are yes:
+
+1. Would an administrator setting up this role do it?
+2. Does a plain `sudo inspectah scan` see it? The one exception is the workload the role exists to run (for `webapp`, the app code and its static files), which a migration does not carry.
+3. Is its expected outcome written down in the role's table in `docs/coverage-detail.md`, in the same commit?
+4. Does it stay within the role's operator-FIXME budget? For `webapp` that is 2: `/etc/hosts` and the SELinux boolean.
+5. Is it the same on every target OS, apart from where its package comes from?
+
+Corner cases stay on the ladder: unit-state cases, at jobs, SysVinit and xinetd, module streams, version locks, ghost packages, mixed-arch installs, writes under `/usr` outside `/usr/local`, compiled binaries, GRUB or kernel arguments, modules-load or modprobe files, custom SELinux modules, NFS or CIFS mounts, static NetworkManager connections, identity stacks, and units configured to fail. The test suite encodes this list as `ROLE_FORBIDDEN_PATTERNS`, and pins each role's whole recorded run per OS in `tests/fixtures/webapp-manifest-*.json`.
+
+The full design is `docs/specs/proposed/2026-11-16-role-profiles-webapp-design.md`. The Coverage Map below and its Profile column stay ladder-only; a role's items and their expected inspectah outcome are in `docs/coverage-detail.md` § Role profiles.
+
 ## Coverage Map
 
 This is the core of the design. Each section maps to a inspectah inspector and specifies exactly what driftify creates to exercise it.
@@ -578,7 +605,7 @@ At run start driftify reads `/var/lib/driftify.stamp`, falling back to the legac
 Usage: sudo ./driftify.py [OPTIONS]
 
 Options:
-  --profile PROFILE    minimal, standard (default), or kitchen-sink
+  --profile PROFILE    minimal, standard (default), or kitchen-sink; role: webapp
   --skip-SECTION       Skip a section (e.g., --skip-nonrpm, --skip-selinux)
   --dry-run            Print what would be done without doing it
   -y, --yes            Skip interactive confirmation prompt
@@ -593,6 +620,7 @@ Examples:
   sudo ./driftify.py                          # Standard profile
   sudo ./driftify.py --profile minimal        # CI-friendly, fast
   sudo ./driftify.py --profile kitchen-sink   # Everything
+  sudo ./driftify.py --profile webapp         # A typical web app server (role)
   sudo ./driftify.py --skip-nonrpm            # Standard, but skip non-RPM software
   sudo ./driftify.py --run-inspectah             # Apply drift then run inspectah scan
 ```
