@@ -20,7 +20,7 @@
     ["etc/sysusers.d/myapp.conf", "0o644", "ba0cfd153a2734945779d90f0fc97ca616212f69db455c8a3458a8b29e382d22"],
     ["home/deploy/.ssh/authorized_keys", "0o600", "7546694ff3c2056f305db87d5782715c254509a8b010afaa77d3ab8ca371e0c1"],
     ["opt/myapp/app/cleanup.py", "0o644", "2c9d9601eaa6cb3e980e9ef32007b9e035bd64bf04bd22711b1301240209ae6c"],
-    ["opt/myapp/app/myapp/__init__.py", "0o644", "8d6e2c87cb784fe754b5345d709b507aabc75a86e1c01829eafb73d7c3f70fb2"],
+    ["opt/myapp/app/myapp/__init__.py", "0o644", "23286b5c5a1aa00aaa12ca0b3b488d4feb2f490d04b493b195d0335c950f3be6"],
     ["opt/myapp/app/myapp/templates/index.html", "0o644", "ea2342c4f708baceb5ac595fc29f1d8b03bc9dc00c96493fba2ed99d58bfd829"],
     ["opt/myapp/app/wsgi.py", "0o644", "b1957835a117109a46a2b418a7557b2b0a10a1814856cbf2caf158b9367e3f3e"],
     ["opt/myapp/requirements.txt", "0o644", "86f2b91362bf2502543d7bdd1d777027cace1da8d18a2815cfec57fedbef7363"],
@@ -50,7 +50,9 @@
     ["semanage", "fcontext", "-a", "-t", "httpd_sys_content_t", "/srv/www(/.*)?"],
     ["restorecon", "-Rv", "/srv/www"],
     ["systemctl", "daemon-reload"],
+    ["nginx", "-t"],
     ["systemctl", "enable", "--now", "nginx"],
+    ["systemctl", "reload-or-restart", "nginx"],
     ["systemctl", "enable", "--now", "myapp"],
     ["systemctl", "enable", "--now", "certbot-renew.timer"]
   ]

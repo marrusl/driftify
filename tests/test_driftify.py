@@ -3044,8 +3044,20 @@ ROLE_RUN_PROBES = {
     "tuned-adm active": (0, "Current active profile: throughput-performance"),
     "systemctl list-unit-files certbot-renew.timer":
         (0, "certbot-renew.timer enabled enabled"),
-    "curl -sf http://127.0.0.1:8000/health": (0, "ok"),
 }
+
+
+def role_run_health_argv(url, *flags):
+    """The services step's bounded health request for *url*."""
+    return ["curl", "-sf", *flags,
+            "--connect-timeout", str(driftify.WEBAPP_HEALTH_CONNECT_TIMEOUT),
+            "--max-time", str(driftify.WEBAPP_HEALTH_MAX_TIME), url]
+
+
+ROLE_RUN_HEALTH = role_run_health_argv(driftify.WEBAPP_HEALTH_URL)
+ROLE_RUN_HEALTH_TLS = role_run_health_argv(driftify.WEBAPP_HEALTH_TLS_URL, "-k")
+for _argv in (ROLE_RUN_HEALTH, ROLE_RUN_HEALTH_TLS):
+    ROLE_RUN_PROBES[" ".join(_argv)] = (0, driftify.WEBAPP_HEALTH_BODY)
 for _unit in ("nginx", "myapp", "certbot-renew.timer"):
     ROLE_RUN_PROBES[f"systemctl is-enabled {_unit}"] = (0, "enabled")
     ROLE_RUN_PROBES[f"systemctl is-active {_unit}"] = (0, "active")
@@ -3128,7 +3140,8 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
                  missing_tools=(), root=None, run_openssl=False):
         """Run `--profile webapp -y` for *os_pair* and return a RoleRun.
 
-        probe: {joined argv: (rc, stdout)}, ahead of every other answer.
+        probe: {joined argv: (rc, stdout)}, ahead of every other answer; a list
+            of answers serves successive calls in order, its last entry repeating.
         cmd_rc: {joined-argv prefix: rc} for run_cmd; the longest prefix wins.
         root: a previous run's root, to run again on the same tree and accounts.
         run_openssl: run the real openssl, its /etc/ arguments mapped into root.
@@ -3226,7 +3239,10 @@ class RoleRunTestCase(RedirectedFixtureTestCase):
             calls.append(("probe", argv))
             key = " ".join(argv)
             if key in probe:
-                return probe[key]
+                answer = probe[key]
+                if isinstance(answer, list):
+                    return answer.pop(0) if len(answer) > 1 else answer[0]
+                return answer
             name = argv[-1]
             if name in ROLE_RUN_ACCOUNTS and argv[:-1] in (["id"], ["getent", "group"]):
                 if name not in accounts:
@@ -4032,6 +4048,8 @@ class TestWebappRole(RoleRunTestCase):
         self.assertRegex(wsgi, r"(?m)^app = ")
         package, _mode = self._file_and_mode(run, f"{app}/myapp/__init__.py")
         self.assertIn('"/health"', package)
+        # The services step's health proof matches this body, not any HTTP 200.
+        self.assertIn(f'return "{driftify.WEBAPP_HEALTH_BODY}"', package)
         template, _mode = self._file_and_mode(run, f"{app}/myapp/templates/index.html")
         self.assertIn("myapp", template)
 
@@ -4159,7 +4177,7 @@ class TestWebappRole(RoleRunTestCase):
 
     # The services step: myapp's unit file, then nginx, myapp and the timer.
     MYAPP_UNIT = "etc/systemd/system/myapp.service"
-    HEALTH = ["curl", "-sf", "http://127.0.0.1:8000/health"]
+    HEALTH = ROLE_RUN_HEALTH
 
     def test_services_content(self):
         run = self.role_run()
@@ -4173,17 +4191,23 @@ class TestWebappRole(RoleRunTestCase):
         self.assertNotIn("Type=", unit)
         order = [run.argv.index(argv) for argv in (
             ["systemctl", "daemon-reload"],
+            ["nginx", "-t"],
             ["systemctl", "enable", "--now", "nginx"],
+            ["systemctl", "reload-or-restart", "nginx"],
             ["systemctl", "enable", "--now", "myapp"],
             ["systemctl", "enable", "--now", "certbot-renew.timer"])]
         self.assertEqual(order, sorted(order))
-        for record in (("services", "planted", "/etc/systemd/system/myapp.service"),
-                       ("services", "planted", "nginx enabled and active"),
-                       ("services", "planted", "myapp.service enabled"),
-                       ("services", "planted",
-                        "myapp.service answers http://127.0.0.1:8000/health"),
-                       ("services", "planted", "certbot-renew.timer enabled and active")):
-            self.assertIn(record, run.drifter._role_log)
+        records = [(sec, status, text) for sec, status, text in run.drifter._role_log
+                   if sec == "services"]
+        self.assertEqual(records, [
+            ("services", "planted", "/etc/systemd/system/myapp.service"),
+            ("services", "planted", "nginx configuration valid (nginx -t)"),
+            ("services", "planted", "nginx reloaded with the role configuration"),
+            ("services", "planted", "nginx enabled and active"),
+            ("services", "planted", "myapp.service started, enabled and active"),
+            ("services", "planted", "myapp.service answers http://127.0.0.1:8000/health"),
+            ("services", "planted", "nginx serves myapp at https://127.0.0.1/health"),
+            ("services", "planted", "certbot-renew.timer enabled and active")])
 
     def test_myapp_health_failure_aborts(self):
         run = self.role_run(probe={" ".join(self.HEALTH): (7, ""),
@@ -4193,6 +4217,107 @@ class TestWebappRole(RoleRunTestCase):
         self.assertIn("myapp.service answers http://127.0.0.1:8000/health: proof failed",
                       run.stdout)
         self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+
+    def test_already_active_nginx_loads_role_configuration(self):
+        # The harness reports nginx active from the start, as on a host where it already ran.
+        run = self.role_run()
+        self.assertEqual(run.code, 0, run.stdout)
+        config_done = run.argv.index(["chgrp", "myapp", "/etc/myapp/app.env"])
+        check = run.argv.index(["nginx", "-t"])
+        reload = run.argv.index(["systemctl", "reload-or-restart", "nginx"])
+        self.assertLess(config_done, check)
+        self.assertLess(run.argv.index(["systemctl", "daemon-reload"]), check)
+        self.assertLess(check, run.argv.index(["systemctl", "enable", "--now", "nginx"]))
+        self.assertLess(check, reload)
+        # The proof through nginx comes after the reload and after myapp answers.
+        tls_probe = run.calls.index(("probe", ROLE_RUN_HEALTH_TLS))
+        self.assertLess(run.calls.index(("cmd", ["systemctl", "reload-or-restart", "nginx"])),
+                        tls_probe)
+        self.assertLess(run.calls.index(("probe", self.HEALTH)), tls_probe)
+        self.assertIn(("services", "planted",
+                       f"nginx serves myapp at {driftify.WEBAPP_HEALTH_TLS_URL}"),
+                      run.drifter._role_log)
+
+    def test_invalid_nginx_configuration_aborts(self):
+        run = self.role_run(cmd_rc={"nginx -t": 1})
+        self.assertEqual(run.code, 1, run.stdout)
+        self.assertIn("nginx configuration valid (nginx -t): proof failed", run.stdout)
+        self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+        self.assertFalse([cmd for cmd in run.argv
+                          if cmd[:1] == ["systemctl"] and cmd[-1] in ("nginx", "myapp")])
+
+    def test_nginx_failing_to_serve_myapp_aborts(self):
+        run = self.role_run(probe={" ".join(ROLE_RUN_HEALTH_TLS): (22, "")})
+        self.assertEqual(run.code, 1, run.stdout)
+        self.assertIn(f"nginx serves myapp at {driftify.WEBAPP_HEALTH_TLS_URL}: proof failed",
+                      run.stdout)
+        self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+
+    def test_failed_myapp_with_unrelated_health_listener_aborts(self):
+        health = " ".join(self.HEALTH)
+        for case, cmd_rc, probe in (
+                ("unit failed, foreign listener",
+                 {}, {"systemctl is-active myapp": (3, "failed"),
+                      health: (0, "<html>another app</html>")}),
+                ("start failed, foreign listener",
+                 {"systemctl enable --now myapp": 1}, {health: (0, "ok")}),
+                ("unit active, foreign listener",
+                 {}, {health: (0, "<html>another app</html>")})):
+            with self.subTest(case=case):
+                run = self.role_run(cmd_rc=cmd_rc, probe=probe)
+                self.assertEqual(run.code, 1, run.stdout)
+                self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+                reason = [line for line in run.stdout.splitlines()
+                          if line.endswith(": proof failed")]
+                self.assertEqual(len(reason), 1, run.stdout)
+                self.assertIn("myapp", reason[0])
+                self.assertNotIn(("services", "planted",
+                                  f"myapp.service answers {driftify.WEBAPP_HEALTH_URL}"),
+                                 run.drifter._role_log)
+
+    def test_health_requests_are_bounded_and_retried(self):
+        for argv in (self.HEALTH, ROLE_RUN_HEALTH_TLS):
+            self.assertIn("--connect-timeout", argv)
+            self.assertIn("--max-time", argv)
+        run = self.role_run(probe={" ".join(self.HEALTH): [
+            (7, ""), (28, ""), (0, driftify.WEBAPP_HEALTH_BODY)]})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertEqual([p for p in run.probes if p == self.HEALTH], [self.HEALTH] * 3)
+        self.assertIn(("services", "planted",
+                       f"myapp.service answers {driftify.WEBAPP_HEALTH_URL}"),
+                      run.drifter._role_log)
+
+    def test_required_proof_failure_stops_the_run(self):
+        later_services = [["systemctl", "daemon-reload"],
+                          ["systemctl", "enable", "--now", "nginx"],
+                          ["systemctl", "enable", "--now", "myapp"],
+                          ["systemctl", "enable", "--now", "certbot-renew.timer"]]
+        static = driftify.WEBAPP_STATIC_DIR
+        for case, probe, reason, absent in (
+                ("nginx disabled", {"systemctl is-enabled nginx": (1, "disabled")},
+                 "nginx enabled and active", later_services[2:]),
+                ("nginx inactive", {"systemctl is-active nginx": (3, "inactive")},
+                 "nginx enabled and active", later_services[2:]),
+                ("myapp disabled", {"systemctl is-enabled myapp": (1, "disabled")},
+                 "myapp.service started, enabled and active", later_services[3:]),
+                ("boolean off",
+                 {"getsebool httpd_can_network_connect": (0, "httpd_can_network_connect --> off")},
+                 "httpd_can_network_connect on",
+                 [["semanage", "fcontext", "-a", "-t", "httpd_sys_content_t", "/srv/www(/.*)?"]]
+                 + later_services),
+                ("wrong static label",
+                 {f"stat -c %C {static}": (0, "system_u:object_r:var_t:s0")},
+                 f"{static} httpd_sys_content_t", later_services)):
+            with self.subTest(case=case):
+                run = self.role_run(probe=probe)
+                self.assertEqual(run.code, 1, run.stdout)
+                self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+                self.assertIn(f"{reason}: proof failed", run.stdout)
+                self.assertIn("driftify stopped (webapp profile, ", run.stdout)
+                for argv in absent:
+                    self.assertNotIn(argv, run.argv)
+                if case in ("boolean off", "wrong static label"):
+                    self.assertFalse((run.root / self.CRON.lstrip("/")).exists())
 
     def test_certbot_timer_absent_recorded_skipped(self):
         run = self.role_run(probe={"systemctl list-unit-files certbot-renew.timer":

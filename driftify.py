@@ -85,8 +85,17 @@ WEBAPP_STATIC_DIR = "/srv/www/myapp/static"
 # myapp's health route and how long the services step waits for it: the unit
 # has no Type=, so it reads active as soon as gunicorn forks.
 WEBAPP_HEALTH_URL = "http://127.0.0.1:8000/health"
+# The same route through nginx's TLS server; curl takes -k for the self-signed pair.
+WEBAPP_HEALTH_TLS_URL = "https://127.0.0.1/health"
 WEBAPP_HEALTH_TRIES = 5
 WEBAPP_HEALTH_INTERVAL = 1
+# Seconds each health request may take, so a listener that accepts and never
+# answers cannot hold the run.
+WEBAPP_HEALTH_CONNECT_TIMEOUT = 2
+WEBAPP_HEALTH_MAX_TIME = 5
+# What myapp's /health returns.  The planted app and the proof share it, so
+# another listener on port 8000 cannot pass for myapp.
+WEBAPP_HEALTH_BODY = "myapp ok"
 
 # The webapp venv's pins.  Each has wheels for Python 3.9 (RHEL 9), 3.12
 # (RHEL 10), 3.13 and 3.14 (Fedora) on x86_64 and aarch64.
@@ -4853,7 +4862,7 @@ server {{
         self._ensure_dir(Path(f"{app_dir}/myapp/templates"))
         for rel, content in (
                 ("wsgi.py", "from myapp import create_app\n\napp = create_app()\n"),
-                ("myapp/__init__.py", """\
+                ("myapp/__init__.py", f"""\
 from flask import Flask, render_template
 
 
@@ -4866,7 +4875,7 @@ def create_app():
 
     @app.route("/health")
     def health():
-        return "ok"
+        return "{WEBAPP_HEALTH_BODY}"
 
     return app
 """),
@@ -4977,10 +4986,10 @@ if __name__ == "__main__":
 
     def _webapp_services(self) -> None:
         """Enable and start nginx, the myapp gunicorn service and the certbot renewal timer"""
-        # Exit codes of enable are unused: the proofs after each one decide.
+        # Exit codes of enable are unused except myapp's start: the proofs decide.
         def enable(unit, start):
-            self.run_cmd(["systemctl", "enable", *(["--now"] if start else []), unit],
-                         check=False)
+            return self.run_cmd(["systemctl", "enable", *(["--now"] if start else []), unit],
+                                check=False)
 
         def enabled(unit):
             return self._probe(["systemctl", "is-enabled", unit])[1].strip() == "enabled"
@@ -4988,6 +4997,19 @@ if __name__ == "__main__":
         def enabled_and_active(unit):
             return enabled(unit) and (
                 self._probe(["systemctl", "is-active", unit])[1].strip() == "active")
+
+        def answers(url, *flags):
+            """True when *url* returns myapp's own health body within the tries."""
+            argv = ["curl", "-sf", *flags,
+                    "--connect-timeout", str(WEBAPP_HEALTH_CONNECT_TIMEOUT),
+                    "--max-time", str(WEBAPP_HEALTH_MAX_TIME), url]
+            for attempt in range(WEBAPP_HEALTH_TRIES):
+                if attempt:
+                    time.sleep(WEBAPP_HEALTH_INTERVAL)
+                rc, body = self._probe(argv)
+                if rc == 0 and body.strip() == WEBAPP_HEALTH_BODY:
+                    return True
+            return False
 
         unit_file = "/etc/systemd/system/myapp.service"
         self._role_write("services", unit_file, unit_file, f"""\
@@ -5010,17 +5032,24 @@ WantedBy=multi-user.target
         self.run_cmd(["systemctl", "daemon-reload"], check=False)
 
         site = "/etc/nginx/conf.d/myapp.conf"
+        nginx_started = False
         if self._role_prereq("services", "nginx",
                              lambda: self._probe(["rpm", "-q", "nginx"])[0] == 0,
                              "nginx package absent (rpm skipped)"):
             # nginx refuses to start when myapp.conf names a missing cert or key.
-            start = self._role_prereq(
+            nginx_started = self._role_prereq(
                 "services", "starting nginx",
                 lambda: not self._path_exists(site) or (
                     self._path_exists(WEBAPP_TLS_KEY) and self._path_exists(WEBAPP_TLS_CERT)),
                 "TLS pair absent (openssl not installed)")
-            enable("nginx", start)
-            if start:
+            if nginx_started:
+                self._role_cmd("services", "nginx configuration valid (nginx -t)",
+                               ["nginx", "-t"])
+            enable("nginx", nginx_started)
+            if nginx_started:
+                # enable --now leaves an nginx that was already running on its old configuration.
+                self._role_cmd("services", "nginx reloaded with the role configuration",
+                               ["systemctl", "reload-or-restart", "nginx"])
                 self._role_prove("services", "nginx enabled and active",
                                  lambda: enabled_and_active("nginx"))
             else:
@@ -5037,17 +5066,20 @@ WantedBy=multi-user.target
                  and self._role_prereq("services", start_item,
                                        lambda: self._path_exists("/etc/myapp/app.env"),
                                        "/etc/myapp/app.env absent (config skipped)"))
-        enable("myapp", start)
-        self._role_prove("services", "myapp.service enabled", lambda: enabled("myapp"))
-        if start:
-            def healthy():
-                for attempt in range(WEBAPP_HEALTH_TRIES):
-                    if attempt:
-                        time.sleep(WEBAPP_HEALTH_INTERVAL)
-                    if self._probe(["curl", "-sf", WEBAPP_HEALTH_URL])[0] == 0:
-                        return True
-                return False
-            self._role_prove("services", f"myapp.service answers {WEBAPP_HEALTH_URL}", healthy)
+        started = enable("myapp", start)
+        if not start:
+            self._role_prove("services", "myapp.service enabled", lambda: enabled("myapp"))
+        else:
+            self._role_prove("services", "myapp.service started, enabled and active",
+                             lambda: started.returncode == 0 and enabled_and_active("myapp"))
+            self._role_prove("services", f"myapp.service answers {WEBAPP_HEALTH_URL}",
+                             lambda: answers(WEBAPP_HEALTH_URL))
+            through_nginx = f"nginx serves myapp at {WEBAPP_HEALTH_TLS_URL}"
+            if nginx_started and self._role_prereq("services", through_nginx,
+                                                   lambda: self._path_exists(site),
+                                                   f"{site} absent (config skipped)"):
+                self._role_prove("services", through_nginx,
+                                 lambda: answers(WEBAPP_HEALTH_TLS_URL, "-k"))
 
         timer = "certbot-renew.timer"
         if self._role_prereq("services", timer,
