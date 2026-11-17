@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -3021,7 +3022,9 @@ class TestStampRunStart(DriftifyTestCase):
 RoleRun = namedtuple("RoleRun", "code argv probes calls root stdout drifter tmpdirs")
 
 ROLE_RUN_HOSTNAME = "webapp-test"
-ROLE_RUN_FLASK_PIN = "3.1.0"
+# pip freeze answers with the role's own flask pin.
+ROLE_RUN_FLASK_PIN = next(spec.split("==")[1] for spec in driftify.WEBAPP_PIP_PACKAGES
+                          if spec.startswith("flask=="))
 ROLE_RUN_KEY_PEM = "-----BEGIN PRIVATE KEY-----\nWEBAPPTESTKEY\n-----END PRIVATE KEY-----\n"
 ROLE_RUN_CERT_PEM = "-----BEGIN CERTIFICATE-----\nWEBAPPTESTCERT\n-----END CERTIFICATE-----\n"
 ROLE_RUN_SEED_FILES = {
@@ -3926,3 +3929,140 @@ class TestWebappRole(RoleRunTestCase):
         self.assertFalse([cmd for cmd in run.argv if cmd[0] == "chgrp"])
         self.assertIn("skipped: app.env group not set: myapp group absent (users skipped)",
                       run.stdout)
+
+    # The webapp cron file: written only when its user, venv and psql exist.
+    CRON = "/etc/cron.d/myapp-maintenance"
+
+    def test_steps_content(self):
+        run = self.role_run()
+        self.assertEqual(run.code, 0, run.stdout)
+
+        hosts, _mode = self._file_and_mode(run, "etc/hosts")
+        block = re.search(r"# BEGIN DRIFTIFY webapp\n(.*)# END DRIFTIFY webapp\n", hosts, re.S)
+        self.assertIsNotNone(block, hosts)
+        self.assertEqual(block.group(1),
+                         "10.0.20.15 db.internal\n10.0.20.16 cache.internal\n")
+        fw_add = ["firewall-cmd", "--permanent", "--add-service=http", "--add-service=https"]
+        fw_reload = ["firewall-cmd", "--reload"]
+        self.assertLess(run.argv.index(fw_add), run.argv.index(fw_reload))
+
+        static = "srv/www/myapp/static"
+        for name in ("style.css", "app.js", "robots.txt"):
+            self.assertEqual(self._file_and_mode(run, f"{static}/{name}")[1], "0o644", name)
+        robots, _mode = self._file_and_mode(run, f"{static}/robots.txt")
+        self.assertTrue(robots.startswith("User-agent: *\n"), robots)
+
+        app = "opt/myapp/app"
+        for rel in ("wsgi.py", "myapp/__init__.py", "cleanup.py"):
+            source, mode = self._file_and_mode(run, f"{app}/{rel}")
+            self.assertEqual(mode, "0o644", rel)
+            compile(source, rel, "exec")
+        wsgi, _mode = self._file_and_mode(run, f"{app}/wsgi.py")
+        self.assertRegex(wsgi, r"(?m)^app = ")
+        package, _mode = self._file_and_mode(run, f"{app}/myapp/__init__.py")
+        self.assertIn('"/health"', package)
+        template, _mode = self._file_and_mode(run, f"{app}/myapp/templates/index.html")
+        self.assertIn("myapp", template)
+        # No session directory on a test host: cleanup.py has nothing to remove.
+        cleanup = subprocess.run([sys.executable, str(run.root / app / "cleanup.py")],
+                                 capture_output=True, text=True, check=False)
+        self.assertEqual((cleanup.returncode, cleanup.stderr), (0, ""))
+
+        venv = driftify.MYAPP_VENV
+        create = ["python3", "-m", "venv", venv]
+        install = [f"{venv}/bin/pip", "install", "--quiet", *driftify.WEBAPP_PIP_PACKAGES]
+        self.assertLess(run.argv.index(create), run.argv.index(install))
+        self.assertEqual(self._file_and_mode(run, "opt/myapp/requirements.txt")[0],
+                         f"flask=={ROLE_RUN_FLASK_PIN}\n")
+
+        sysctl, _mode = self._file_and_mode(run, "etc/sysctl.d/90-webapp.conf")
+        for line in ("net.core.somaxconn = 4096", "net.ipv4.tcp_tw_reuse = 1",
+                     "net.ipv4.ip_local_port_range = 10240 65000", "fs.file-max = 2097152"):
+            self.assertIn(line + "\n", sysctl)
+
+        for argv in (["tuned-adm", "profile", "throughput-performance"],
+                     ["setsebool", "-P", "httpd_can_network_connect", "on"],
+                     ["semanage", "fcontext", "-a", "-t", "httpd_sys_content_t",
+                      "/srv/www(/.*)?"],
+                     ["restorecon", "-Rv", "/srv/www"]):
+            self.assertIn(argv, run.argv)
+
+        self.assertEqual(self._file_and_mode(run, self.CRON.lstrip("/")), (
+            "15 3 * * * myapp /opt/myapp/venv/bin/python /opt/myapp/app/cleanup.py\n"
+            "30 4 * * 0 myapp /usr/bin/psql -h db.internal -U myapp -c 'VACUUM ANALYZE'\n",
+            "0o644"))
+
+        for cmd in run.argv:
+            if cmd[0] == "chown":
+                self.assertFalse([a for a in cmd[1:]
+                                  if a.startswith(("/opt/myapp", "/srv/www"))], cmd)
+
+        log = run.drifter._role_log
+        for record in (("network", "planted", "firewalld http and https services"),
+                       ("nonrpm", "planted", f"{venv} (gunicorn --version)"),
+                       ("kernel", "planted", "tuned profile throughput-performance"),
+                       ("selinux", "planted", "httpd_can_network_connect on"),
+                       ("selinux", "planted", "/srv/www/myapp/static httpd_sys_content_t"),
+                       ("scheduled", "planted", self.CRON)):
+            self.assertIn(record, log)
+
+    def test_firewalld_not_running_is_recorded_skipped(self):
+        run = self.role_run(cmd_rc={"firewall-cmd": 252}, probe={
+            "firewall-cmd --query-service=http": (252, "no"),
+            "firewall-cmd --query-service=https": (252, "no")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn(("network", "skipped", "firewalld http and https services"),
+                      run.drifter._role_log)
+        self.assertIn("skipped: firewalld http and https services", run.stdout)
+        self.assertTrue((run.root / self.CRON.lstrip("/")).is_file())
+
+    def test_firewalld_absent_is_recorded_skipped(self):
+        run = self.role_run(missing_tools=("firewall-cmd",))
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertFalse([cmd for cmd in run.argv + run.probes if cmd[0] == "firewall-cmd"])
+        self.assertIn("skipped: firewalld http and https services: firewall-cmd not installed",
+                      run.stdout)
+
+    def test_tuned_not_active_is_recorded_skipped(self):
+        run = self.role_run(
+            cmd_rc={"tuned-adm profile": 1},
+            probe={"tuned-adm active": (0, "Current active profile: virtual-guest")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn(("kernel", "skipped", "tuned profile throughput-performance"),
+                      run.drifter._role_log)
+        self.assertIn("skipped: tuned profile throughput-performance", run.stdout)
+
+    def test_rerun_after_abort_completes(self):
+        gunicorn = f"{driftify.MYAPP_VENV}/bin/gunicorn --version"
+        first = self.role_run(probe={gunicorn: (1, "")})
+        self.assertEqual(first.code, 1, first.stdout)
+        self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+
+        run = self.role_run(root=first.root)
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertFalse([cmd for cmd in run.argv
+                          if cmd[0] in ("useradd", "systemd-sysusers", "openssl")])
+        self.assertIsNotNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+        self.assertTrue((run.root / self.CRON.lstrip("/")).is_file())
+
+    def test_venv_failure_aborts(self):
+        run = self.role_run(cmd_rc={"python3 -m venv": 1},
+                            probe={f"{driftify.MYAPP_VENV}/bin/gunicorn --version": (1, "")})
+        self.assertEqual(run.code, 1, run.stdout)
+        self.assertIn(f"{driftify.MYAPP_VENV} (gunicorn --version): proof failed", run.stdout)
+        self.assertIn("driftify stopped (webapp profile, ", run.stdout)
+        self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+        self.assertFalse((run.root / "opt/myapp/requirements.txt").exists())
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] == "setsebool"])
+
+    def test_scheduled_prereqs_record_cron_skipped(self):
+        gunicorn = f"{driftify.MYAPP_VENV}/bin/gunicorn --version"
+        for skip, probe, reason in (
+                (("users",), {}, "myapp account absent (users skipped)"),
+                (("nonrpm",), {gunicorn: (1, "")}, "venv absent (nonrpm skipped)"),
+                ((), {"rpm -q postgresql": (1, "")}, "postgresql not installed")):
+            with self.subTest(reason=reason):
+                run = self.role_run(skip=skip, probe=probe)
+                self.assertEqual(run.code, 0, run.stdout)
+                self.assertFalse((run.root / self.CRON.lstrip("/")).exists())
+                self.assertIn(f"skipped: {self.CRON}: {reason}", run.stdout)

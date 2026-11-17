@@ -79,6 +79,31 @@ WEBAPP_SSHD_HARDENING = "/etc/ssh/sshd_config.d/00-hardening.conf"
 WEBAPP_TLS_KEY = "/etc/pki/tls/private/myapp.key"
 WEBAPP_TLS_CERT = "/etc/pki/tls/certs/myapp.crt"
 
+# The static tree nginx serves and the selinux step labels.
+WEBAPP_STATIC_DIR = "/srv/www/myapp/static"
+
+# The webapp venv's pins.  Each has wheels for Python 3.9 (RHEL 9), 3.12
+# (RHEL 10), 3.13 and 3.14 (Fedora) on x86_64 and aarch64.
+WEBAPP_PIP_PACKAGES = ["flask==3.1.3", "gunicorn==23.0.0", "psycopg[binary]==3.2.13"]
+# What those pins resolve to on Python 3.9.  importlib-metadata, zipp and
+# typing-extensions are needed only there and below 3.13, but install anywhere.
+WEBAPP_REQUIREMENTS_FALLBACK = (
+    "blinker==1.9.0\n"
+    "click==8.1.8\n"
+    "flask==3.1.3\n"
+    "gunicorn==23.0.0\n"
+    "importlib-metadata==8.7.1\n"
+    "itsdangerous==2.2.0\n"
+    "jinja2==3.1.6\n"
+    "markupsafe==3.0.4\n"
+    "packaging==26.3\n"
+    "psycopg==3.2.13\n"
+    "psycopg-binary==3.2.13\n"
+    "typing-extensions==4.16.0\n"
+    "werkzeug==3.1.9\n"
+    "zipp==3.23.1\n"
+)
+
 # Section names as the ladder's "Skipping <name> section" lines print them.
 SECTION_SKIP_NAMES = {
     "rpm": "RPM", "users": "Users", "config": "Config", "network": "Network",
@@ -4784,27 +4809,165 @@ server {{
 
     def _webapp_network(self) -> None:
         """Open http and https in firewalld and add backend hosts to /etc/hosts"""
-        pass
+        services = "firewalld http and https services"
+        if self._role_prereq("network", services,
+                             lambda: shutil.which("firewall-cmd") is not None,
+                             "firewall-cmd not installed"):
+            # Exit codes unused: with firewalld stopped --permanent exits 252,
+            # and the queries below record that as skipped, not an abort.
+            self.run_cmd(["firewall-cmd", "--permanent",
+                          "--add-service=http", "--add-service=https"], check=False)
+            self.run_cmd(["firewall-cmd", "--reload"], check=False)
+            self._role_prove(
+                "network", services,
+                lambda: all(self._probe(["firewall-cmd", f"--query-service={name}"])[1].strip()
+                            == "yes" for name in ("http", "https")),
+                on_fail="skip")
+
+        hosts = "/etc/hosts"
+        self._append_managed_block(hosts, "webapp",
+                                   "10.0.20.15 db.internal\n10.0.20.16 cache.internal")
+        self._role_prove("network", f"{hosts} backend entries", lambda: self._path_exists(hosts))
 
     def _webapp_storage(self) -> None:
         """Create the static file tree under /srv/www/myapp"""
-        pass
+        self._ensure_dir(Path(WEBAPP_STATIC_DIR))
+        for name, content in (
+                ("style.css", "body { font-family: sans-serif; margin: 2rem; }\n"),
+                ("app.js", 'document.addEventListener("DOMContentLoaded", () => {\n'
+                           '  document.body.dataset.ready = "true";\n'
+                           "});\n"),
+                ("robots.txt", "User-agent: *\nDisallow:\n")):
+            path = f"{WEBAPP_STATIC_DIR}/{name}"
+            self._role_write("storage", path, path, content)
 
     def _webapp_nonrpm(self) -> None:
         """Deploy the app under /opt/myapp with a gunicorn venv"""
-        pass
+        app_dir = f"{MYAPP_DIR}/app"
+        self._ensure_dir(Path(f"{app_dir}/myapp/templates"))
+        for rel, content in (
+                ("wsgi.py", "from myapp import create_app\n\napp = create_app()\n"),
+                ("myapp/__init__.py", """\
+from flask import Flask, render_template
+
+
+def create_app():
+    app = Flask(__name__)
+
+    @app.route("/")
+    def index():
+        return render_template("index.html")
+
+    @app.route("/health")
+    def health():
+        return "ok"
+
+    return app
+"""),
+                ("myapp/templates/index.html", """\
+<!doctype html>
+<html>
+<head>
+  <title>myapp</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js"></script>
+</head>
+<body>
+  <h1>myapp</h1>
+  <p>myapp is running.</p>
+</body>
+</html>
+"""),
+                ("cleanup.py", """\
+\"\"\"Remove session files older than a day.  Run nightly from cron.\"\"\"
+import sys
+import time
+from pathlib import Path
+
+SESSION_DIR = Path("/var/lib/myapp/sessions")
+MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+def main():
+    if not SESSION_DIR.is_dir():
+        return 0
+    cutoff = time.time() - MAX_AGE_SECONDS
+    for path in SESSION_DIR.glob("*.session"):
+        if path.stat().st_mtime < cutoff:
+            path.unlink()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+""")):
+            path = f"{app_dir}/{rel}"
+            self._role_write("nonrpm", path, path, content)
+
+        # Exit codes unused: gunicorn --version proves the venv and its install.
+        self.run_cmd(["python3", "-m", "venv", MYAPP_VENV], check=False)
+        self.run_cmd([f"{MYAPP_VENV}/bin/pip", "install", "--quiet", *WEBAPP_PIP_PACKAGES],
+                     check=False)
+        self._role_prove("nonrpm", f"{MYAPP_VENV} (gunicorn --version)",
+                         lambda: self._probe([f"{MYAPP_VENV}/bin/gunicorn", "--version"])[0] == 0)
+
+        requirements = f"{MYAPP_DIR}/requirements.txt"
+        self._write_venv_requirements(MYAPP_DIR, MYAPP_VENV, WEBAPP_REQUIREMENTS_FALLBACK)
+        self._role_prove("nonrpm", requirements, lambda: self._path_exists(requirements))
 
     def _webapp_kernel(self) -> None:
         """Tune network sysctls for a busy web server and select the throughput-performance tuned profile"""
-        pass
+        sysctl = "/etc/sysctl.d/90-webapp.conf"
+        self._role_write("kernel", sysctl, sysctl,
+                         "net.core.somaxconn = 4096\n"
+                         "net.ipv4.tcp_tw_reuse = 1\n"
+                         "net.ipv4.ip_local_port_range = 10240 65000\n"
+                         "fs.file-max = 2097152\n")
+
+        self._set_tuned_profile()
+        self._role_prove(
+            "kernel", "tuned profile throughput-performance",
+            lambda: "throughput-performance" in self._probe(["tuned-adm", "active"])[1],
+            on_fail="skip")
 
     def _webapp_selinux(self) -> None:
         """Let nginx reach the app (httpd_can_network_connect) and label the static tree httpd_sys_content_t"""
-        pass
+        boolean = "httpd_can_network_connect"
+        self.run_cmd(["setsebool", "-P", boolean, "on"], check=False)
+        self._role_prove("selinux", f"{boolean} on",
+                         lambda: self._probe(["getsebool", boolean])[1].split()[-1:] == ["on"])
+
+        label = f"{WEBAPP_STATIC_DIR} httpd_sys_content_t"
+        if (self._role_prereq("selinux", label,
+                              lambda: self._path_exists(WEBAPP_STATIC_DIR),
+                              "static tree absent (storage skipped)")
+                and self._role_prereq("selinux", label,
+                                      lambda: shutil.which("semanage") is not None,
+                                      "semanage not installed (rpm skipped)")):
+            self._add_selinux_fcontext()
+            self._role_prove(
+                "selinux", label,
+                lambda: "httpd_sys_content_t" in self._probe(
+                    ["stat", "-c", "%C", WEBAPP_STATIC_DIR])[1])
 
     def _webapp_scheduled(self) -> None:
         """Add nightly session cleanup and a weekly database maintenance job in /etc/cron.d"""
-        pass
+        cron = "/etc/cron.d/myapp-maintenance"
+        if (self._role_prereq("scheduled", cron,
+                              lambda: self._probe(["id", "myapp"])[0] == 0,
+                              "myapp account absent (users skipped)")
+                and self._role_prereq("scheduled", cron,
+                                      lambda: self._probe(
+                                          [f"{MYAPP_VENV}/bin/gunicorn", "--version"])[0] == 0,
+                                      "venv absent (nonrpm skipped)")
+                and self._role_prereq("scheduled", cron,
+                                      lambda: self._probe(["rpm", "-q", "postgresql"])[0] == 0,
+                                      "postgresql not installed")):
+            self._role_write("scheduled", cron, cron,
+                             f"15 3 * * * myapp {MYAPP_VENV}/bin/python"
+                             f" {MYAPP_DIR}/app/cleanup.py\n"
+                             "30 4 * * 0 myapp /usr/bin/psql -h db.internal -U myapp"
+                             " -c 'VACUUM ANALYZE'\n")
 
     def _webapp_services(self) -> None:
         """Enable and start nginx, the myapp gunicorn service and the certbot renewal timer"""
