@@ -339,14 +339,15 @@ stub every proof in one place.
 | `deploy` account | `id deploy` exits 0 | abort |
 | File the role writes | `_path_exists(path)` after the write. The write helpers either write, raise (which ends the run with a traceback, as in the ladder) or skip with a warning on a dangling symlink | abort |
 | `chown`, `chgrp`, `chmod` through `run_cmd` | exit 0 | abort |
-| TLS pair | `openssl` exits 0 and both files exist | abort |
-| venv | `/opt/myapp/venv/bin/gunicorn --version` exits 0 | abort |
+| TLS pair | `openssl` exits 0 and both files exist; a rerun that finds both files compares their public keys first and re-signs the certificate from the existing key on a mismatch | abort |
+| `python3 -m venv`, `pip install` | exit 0 | abort |
+| venv | `/opt/myapp/venv/bin/gunicorn --version` exits 0, and every pin in `WEBAPP_PIP_PACKAGES` appears in `pip freeze --local` (an earlier install can leave a working gunicorn at another version) | abort |
 | SELinux boolean | `getsebool httpd_can_network_connect` prints `on` | abort |
 | Static tree label | `stat -c %C /srv/www/myapp/static` contains `httpd_sys_content_t` | abort |
 | firewalld services | `firewall-cmd --query-service=http` and `--query-service=https` print `yes` | recorded skipped (nginx still answers locally) |
 | tuned profile | `tuned-adm active` names `throughput-performance` | recorded skipped |
-| nginx | `systemctl is-enabled nginx` prints `enabled` and `systemctl is-active nginx` prints `active` | abort |
-| myapp | enabled as above, and `curl -sf http://127.0.0.1:8000/health` exits 0 within 5 tries 1 s apart. `is-active` alone is not proof: the unit has no `Type=`, so it is `simple` and reads `active` as soon as gunicorn is forked (recalled) | abort |
+| nginx | `nginx -t` exits 0 before `systemctl enable --now nginx` (failure aborts), then `systemctl reload-or-restart nginx` exits 0 so an nginx that was already running picks up the role's configuration, then `systemctl is-enabled nginx` prints `enabled` and `systemctl is-active nginx` prints `active` | abort |
+| myapp | the `systemctl enable --now myapp` exit code is 0, `is-enabled` prints `enabled` and `is-active` prints `active`; then `curl -sf http://127.0.0.1:8000/health` exits 0 and its body equals `WEBAPP_HEALTH_BODY` (`myapp ok`) within 5 tries 1 s apart, each try with a connect timeout and a total timeout so a hung listener cannot stall the run. `is-active` alone is not proof: the unit has no `Type=`, so it is `simple` and reads `active` as soon as gunicorn is forked (recalled), and another listener on port 8000 can answer 200. After myapp is proved, `curl -skf https://127.0.0.1/health` through nginx must return the same body | abort |
 | `certbot-renew.timer` | `systemctl list-unit-files certbot-renew.timer` output names `certbot-renew.timer` (the output, not the exit code), then enabled and active as for nginx | not named (certbot is an EPEL extra and may not install): recorded skipped. Named but not enabled and active: recorded skipped |
 
 **Abort** means `_role_abort(reason)`: print an error naming the item and
@@ -379,7 +380,7 @@ packages, so they can be missing after an rpm step that completed.
 | starting `myapp.service` | `/etc/myapp/app.env` (`EnvironmentFile=` has no `-` prefix) | config |
 | starting `nginx`, when `conf.d/myapp.conf` was written | the TLS pair that file names | config, through `openssl` from rpm |
 | `/etc/cron.d/myapp-maintenance` | `myapp` account (the jobs' user) | users |
-| `/etc/cron.d/myapp-maintenance` | the venv (its `gunicorn --version` proof; the first job runs its `python`) | nonrpm |
+| `/etc/cron.d/myapp-maintenance` | the venv (its `gunicorn --version` and pin proofs; the first job runs its `python`) | nonrpm |
 | `/etc/cron.d/myapp-maintenance` | `postgresql` package (the second job runs `psql`) | rpm |
 | static tree label | `/srv/www/myapp/static` | storage |
 | static tree label | the fcontext rule (`semanage`) | rpm |
@@ -415,7 +416,9 @@ The role path does not add a prose mirror:
 - **Summary (after the run):** `_print_summary()` gets one early branch,
   before `_rpm_package_counts()` (`driftify.py:4087`): under a role it prints
   the banner, then each section's recorded lines, then the stamp path and the
-  inspectah hint, and returns. In a dry run it prints `Dry run: nothing was
+  inspectah hint, and returns. Under a role the hint is `sudo inspectah scan`
+  only, because `--run-inspectah` alone selects the standard rung, which the
+  role's stamp refuses. In a dry run it prints `Dry run: nothing was
   planted` and the plan lines instead of recorded lines. The ladder summary
   below the branch is untouched.
 - **Package counts:** role packages live in their own constants:
@@ -602,7 +605,7 @@ need `myapp` at build time, because it does not exist then:
   moment. That works on the host and in the image alike, whatever UID the
   account gets on each.
 - **`/opt/myapp`:** root-owned on the host (directories 0755, files 0644).
-  The service only reads it. In the image the venv is built by a `RUN` line,
+  The service only reads it. The role sets `chmod 0755` on the app directories after creating them, and `chmod -R go+rX` on the venv after `pip install`, so root's umask does not decide whether `myapp` can read them. In the image the venv is built by a `RUN` line,
   as root, and the app code is the operator's to ship, so it is root-owned
   there too, and host and image agree.
 - **`/srv/www/myapp/static`:** root-owned, read by nginx. Host data, not
@@ -646,8 +649,12 @@ user out at the next sshd restart. The summary carries the same
 one run, so the pair has its own helper, `_webapp_tls_pair()`, instead of two
 independent writes:
 
-1. Both files exist: do nothing (a rerun keeps the pair).
-2. The key exists and the certificate does not: sign a new certificate from
+1. Both files exist and carry the same public key (`openssl pkey -pubout`
+   on the key equals `openssl x509 -pubkey -noout` on the certificate): do
+   nothing (a rerun keeps the pair).
+2. The key exists and the certificate does not, or the two public keys
+   differ (an interrupt between writing a new key and its certificate leaves
+   the old certificate): sign a new certificate from
    the existing key, `openssl req -new -x509 -key
    /etc/pki/tls/private/myapp.key -days 365 -subj /CN=<hostname> -out
    <tmp>/myapp.crt`, and write it.
@@ -752,7 +759,7 @@ certbot renewal timer`.
 | Item | Outcome | Evidence |
 |---|---|---|
 | `/etc/systemd/system/myapp.service`: `User=myapp`, `EnvironmentFile=/etc/myapp/app.env`, `ExecStart=/opt/myapp/venv/bin/gunicorn -w 4 -b 127.0.0.1:8000 wsgi:app`, `WorkingDirectory=/opt/myapp/app`, `StateDirectory=myapp`, `LogsDirectory=myapp`, `[Install] WantedBy=multi-user.target` | Clean `enable` row; unit file in the config tree | code: the "holds a redacted value" omission applies to template instances only (`InstanceConfigNotStaged` in `unit_plan.rs`), and this unit is not one. No renderer reads `User=` |
-| `systemctl enable --now nginx myapp`, each proved as in [Outcomes](#outcomes-proofs-and-aborts) (`myapp` by its health route) | Clean `enable` rows | measured |
+| `systemctl enable --now nginx myapp`, each proved as in [Outcomes](#outcomes-proofs-and-aborts) (nginx after `nginx -t` and a reload, `myapp` by its health route, directly and through nginx) | Clean `enable` rows | measured |
 | `systemctl enable --now certbot-renew.timer` when `list-unit-files` names it (shipped by the certbot package), proved enabled and active; recorded skipped otherwise | Clean `enable` row | code |
 | No masks, no `Also=` pairs, no static units, no socket and service splits, no `.upholds`, no template instances, no SysVinit or xinetd | n/a | |
 
@@ -948,13 +955,13 @@ is what produces the `tearDown` `IndexError` above.
    - replaces `run_cmd` with a recorder that appends each argv and returns a
      `CompletedProcess` with exit 0. Canned side effects: for `openssl`, it
      writes fixed PEM text to the `-keyout` and `-out` paths in the argv; for
-     `pip freeze`, it returns fixed stdout;
+     `pip freeze`, it returns the pinned packages as fixed stdout;
    - stubs `_probe` with a table of passing answers (each `rpm -q`,
      `getsebool` printing `on`, `stat -c %C` printing `httpd_sys_content_t`,
      `tuned-adm active`, `firewall-cmd --query-service`, `systemctl
      is-enabled` and `is-active`, `systemctl list-unit-files
      certbot-renew.timer` naming the timer, the gunicorn `--version`, the
-     health `curl`), which a negative test overrides for one key. The `id`
+     health `curl`, which answers with the health body), which a negative test overrides for one key. The `id`
      and `getent` answers are stateful: a name fails until the recorder has
      seen the `useradd` or `systemd-sysusers` that creates it, and passes
      afterwards, so test 4 records the fresh-host `useradd` and test 6's
@@ -1047,7 +1054,7 @@ New class `TestWebappRole`, on `DriftifyTestCase` and `RoleRunTestCase`:
    nginx` exits 1: `run()` exits 1, the stamp's `finished` is `null`, and the
    summary printed before exit lists the outcomes recorded so far. (c)
    `systemctl is-active myapp` prints `active` and the health `curl` fails
-   on every try: `run()` exits 1. (d)
+   or returns another body on every try: `run()` exits 1. (d)
    `list-unit-files` does not name `certbot-renew.timer`: the timer is recorded skipped and the
    run completes.
 9. **Skipped prerequisites.** `--skip-users` with `id myapp` failing: the
@@ -1425,7 +1432,7 @@ When each is fixed, the role's expected totals change through B, R or P as
 - Exact pins for `flask`, `gunicorn` and `psycopg[binary]` (wheels on every
   target, as above) and the fallback `requirements.txt`.
 - The Flask app's content, kept small: one page that names the app, and the
-  `/health` route the `myapp` proof calls, and `cleanup.py`, a few lines that
+  `/health` route the `myapp` proof calls (it returns the body `myapp ok`), and `cleanup.py`, a few lines that
   remove expired session files and exit 0 when there are none.
 - The exact text of `settings.toml`, the cron commands, the canned PEM text
   in the test recorder, and the plan and summary lines, within what this spec
