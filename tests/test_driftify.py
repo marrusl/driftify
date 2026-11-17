@@ -3577,6 +3577,17 @@ class TestWebappRole(RoleRunTestCase):
         self.assertIn(f"WARNING: PermitRootLogin no was written to {hardening}.", out)
         self.assertIn("sshd enforces it from its next restart or reboot.", out)
 
+    def test_role_summary_hint_respects_stamp_refusal(self):
+        # `--run-inspectah` alone selects the standard rung, which a role stamp refuses.
+        role = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
+        _code, out, _err = self._run(role._print_role_summary)
+        self.assertIn("Run inspectah: sudo inspectah scan", out)
+        self.assertNotIn("--run-inspectah", out)
+        ladder = driftify.Driftify("standard", dry_run=True, skip_sections=[])
+        _code, out, _err = self._run(ladder._print_stamp_and_hint)
+        self.assertIn("Run inspectah: sudo ./driftify.py --run-inspectah", out)
+        self.assertIn("or: sudo inspectah scan", out)
+
     def test_role_helpers(self):
         d = driftify.Driftify("webapp", dry_run=False, skip_sections=[])
         self.assertTrue(d._role_prove("kernel", "tuned", lambda: True))

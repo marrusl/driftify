@@ -4248,7 +4248,10 @@ domain=INTERNAL
         """Print the stamp path and, unless --run-inspectah, how to run inspectah."""
         print()
         _info(f"{_I.STAMP}  Stamp file: {STAMP_PATH}")
-        if not self.run_inspectah:
+        if not self.run_inspectah and self.is_role:
+            # `--run-inspectah` alone selects the standard rung, which a role stamp refuses.
+            _info(f"{_I.ROCKET}  Run inspectah: sudo inspectah scan")
+        elif not self.run_inspectah:
             _info(f"{_I.ROCKET}  Run inspectah: sudo ./driftify.py --run-inspectah")
             _info(f"             or: sudo inspectah scan")
 
