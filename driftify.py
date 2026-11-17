@@ -82,6 +82,12 @@ WEBAPP_TLS_CERT = "/etc/pki/tls/certs/myapp.crt"
 # The static tree nginx serves and the selinux step labels.
 WEBAPP_STATIC_DIR = "/srv/www/myapp/static"
 
+# myapp's health route and how long the services step waits for it: the unit
+# has no Type=, so it reads active as soon as gunicorn forks.
+WEBAPP_HEALTH_URL = "http://127.0.0.1:8000/health"
+WEBAPP_HEALTH_TRIES = 5
+WEBAPP_HEALTH_INTERVAL = 1
+
 # The webapp venv's pins.  Each has wheels for Python 3.9 (RHEL 9), 3.12
 # (RHEL 10), 3.13 and 3.14 (Fedora) on x86_64 and aarch64.
 WEBAPP_PIP_PACKAGES = ["flask==3.1.3", "gunicorn==23.0.0", "psycopg[binary]==3.2.13"]
@@ -4971,7 +4977,86 @@ if __name__ == "__main__":
 
     def _webapp_services(self) -> None:
         """Enable and start nginx, the myapp gunicorn service and the certbot renewal timer"""
-        pass
+        # Exit codes of enable are unused: the proofs after each one decide.
+        def enable(unit, start):
+            self.run_cmd(["systemctl", "enable", *(["--now"] if start else []), unit],
+                         check=False)
+
+        def enabled(unit):
+            return self._probe(["systemctl", "is-enabled", unit])[1].strip() == "enabled"
+
+        def enabled_and_active(unit):
+            return enabled(unit) and (
+                self._probe(["systemctl", "is-active", unit])[1].strip() == "active")
+
+        unit_file = "/etc/systemd/system/myapp.service"
+        self._role_write("services", unit_file, unit_file, f"""\
+[Unit]
+Description=myapp web application
+After=network.target
+
+[Service]
+User=myapp
+EnvironmentFile=/etc/myapp/app.env
+WorkingDirectory={MYAPP_DIR}/app
+ExecStart={MYAPP_VENV}/bin/gunicorn -w 4 -b 127.0.0.1:8000 wsgi:app
+StateDirectory=myapp
+LogsDirectory=myapp
+
+[Install]
+WantedBy=multi-user.target
+""")
+        # Exit code unused: the enabled proofs below cover what it is for.
+        self.run_cmd(["systemctl", "daemon-reload"], check=False)
+
+        site = "/etc/nginx/conf.d/myapp.conf"
+        if self._role_prereq("services", "nginx",
+                             lambda: self._probe(["rpm", "-q", "nginx"])[0] == 0,
+                             "nginx package absent (rpm skipped)"):
+            # nginx refuses to start when myapp.conf names a missing cert or key.
+            start = self._role_prereq(
+                "services", "starting nginx",
+                lambda: not self._path_exists(site) or (
+                    self._path_exists(WEBAPP_TLS_KEY) and self._path_exists(WEBAPP_TLS_CERT)),
+                "TLS pair absent (openssl not installed)")
+            enable("nginx", start)
+            if start:
+                self._role_prove("services", "nginx enabled and active",
+                                 lambda: enabled_and_active("nginx"))
+            else:
+                self._role_prove("services", "nginx enabled", lambda: enabled("nginx"))
+
+        start_item = "starting myapp.service"
+        start = (self._role_prereq("services", start_item,
+                                   lambda: self._probe(["id", "myapp"])[0] == 0,
+                                   "myapp account absent (users skipped)")
+                 and self._role_prereq("services", start_item,
+                                       lambda: self._probe(
+                                           [f"{MYAPP_VENV}/bin/gunicorn", "--version"])[0] == 0,
+                                       "venv absent (nonrpm skipped)")
+                 and self._role_prereq("services", start_item,
+                                       lambda: self._path_exists("/etc/myapp/app.env"),
+                                       "/etc/myapp/app.env absent (config skipped)"))
+        enable("myapp", start)
+        self._role_prove("services", "myapp.service enabled", lambda: enabled("myapp"))
+        if start:
+            def healthy():
+                for attempt in range(WEBAPP_HEALTH_TRIES):
+                    if attempt:
+                        time.sleep(WEBAPP_HEALTH_INTERVAL)
+                    if self._probe(["curl", "-sf", WEBAPP_HEALTH_URL])[0] == 0:
+                        return True
+                return False
+            self._role_prove("services", f"myapp.service answers {WEBAPP_HEALTH_URL}", healthy)
+
+        timer = "certbot-renew.timer"
+        if self._role_prereq("services", timer,
+                             lambda: timer in self._probe(["systemctl", "list-unit-files",
+                                                           timer])[1],
+                             "certbot not installed"):
+            enable(timer, True)
+            self._role_prove("services", f"{timer} enabled and active",
+                             lambda: enabled_and_active(timer), on_fail="skip")
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────

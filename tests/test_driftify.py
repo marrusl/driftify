@@ -4066,3 +4066,99 @@ class TestWebappRole(RoleRunTestCase):
                 self.assertEqual(run.code, 0, run.stdout)
                 self.assertFalse((run.root / self.CRON.lstrip("/")).exists())
                 self.assertIn(f"skipped: {self.CRON}: {reason}", run.stdout)
+
+    # The services step: myapp's unit file, then nginx, myapp and the timer.
+    MYAPP_UNIT = "etc/systemd/system/myapp.service"
+    HEALTH = ["curl", "-sf", "http://127.0.0.1:8000/health"]
+
+    def test_services_content(self):
+        run = self.role_run()
+        self.assertEqual(run.code, 0, run.stdout)
+        unit = (run.root / self.MYAPP_UNIT).read_text()
+        for line in ("User=myapp", "EnvironmentFile=/etc/myapp/app.env",
+                     "ExecStart=/opt/myapp/venv/bin/gunicorn -w 4 -b 127.0.0.1:8000 wsgi:app",
+                     "WorkingDirectory=/opt/myapp/app", "StateDirectory=myapp",
+                     "LogsDirectory=myapp", "[Install]", "WantedBy=multi-user.target"):
+            self.assertIn(line, unit.splitlines())
+        self.assertNotIn("Type=", unit)
+        order = [run.argv.index(argv) for argv in (
+            ["systemctl", "daemon-reload"],
+            ["systemctl", "enable", "--now", "nginx"],
+            ["systemctl", "enable", "--now", "myapp"],
+            ["systemctl", "enable", "--now", "certbot-renew.timer"])]
+        self.assertEqual(order, sorted(order))
+        for record in (("services", "planted", "/etc/systemd/system/myapp.service"),
+                       ("services", "planted", "nginx enabled and active"),
+                       ("services", "planted", "myapp.service enabled"),
+                       ("services", "planted",
+                        "myapp.service answers http://127.0.0.1:8000/health"),
+                       ("services", "planted", "certbot-renew.timer enabled and active")):
+            self.assertIn(record, run.drifter._role_log)
+
+    def test_myapp_health_failure_aborts(self):
+        run = self.role_run(probe={" ".join(self.HEALTH): (7, ""),
+                                   "systemctl is-active myapp": (0, "active")})
+        self.assertEqual(run.code, 1, run.stdout)
+        self.assertEqual([p for p in run.probes if p == self.HEALTH], [self.HEALTH] * 5)
+        self.assertIn("myapp.service answers http://127.0.0.1:8000/health: proof failed",
+                      run.stdout)
+        self.assertIsNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+
+    def test_certbot_timer_absent_recorded_skipped(self):
+        run = self.role_run(probe={"systemctl list-unit-files certbot-renew.timer":
+                                   (1, "0 unit files listed.")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn("skipped: certbot-renew.timer: certbot not installed", run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if "certbot-renew.timer" in cmd])
+        self.assertIsNotNone(json.loads(driftify.STAMP_PATH.read_text())["finished"])
+
+    def test_certbot_timer_not_active_recorded_skipped(self):
+        run = self.role_run(probe={"systemctl is-active certbot-renew.timer": (3, "inactive")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn("skipped: certbot-renew.timer enabled and active", run.stdout)
+
+    def test_skip_users_records_dependents_skipped(self):
+        run = self.role_run(skip=("users",), probe={"id myapp": (1, "")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] == "chgrp"])
+        self.assertIn("skipped: app.env group not set: myapp account absent (users skipped)",
+                      run.stdout)
+        self.assertIn("skipped: starting myapp.service: myapp account absent (users skipped)",
+                      run.stdout)
+        self.assertIn(["systemctl", "enable", "myapp"], run.argv)
+        self.assertNotIn(["systemctl", "enable", "--now", "myapp"], run.argv)
+        self.assertTrue((run.root / self.MYAPP_UNIT).is_file())
+        self.assertNotIn(self.HEALTH, run.probes)
+
+    def test_skip_rpm_without_semanage_records_label_skipped(self):
+        run = self.role_run(skip=("rpm",), missing_tools=("semanage",))
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn("skipped: /srv/www/myapp/static httpd_sys_content_t: "
+                      "semanage not installed (rpm skipped)", run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if cmd[0] in ("semanage", "restorecon")])
+
+    def test_skip_config_records_myapp_start_skipped(self):
+        run = self.role_run(skip=("config",))
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn(["systemctl", "enable", "myapp"], run.argv)
+        self.assertNotIn(["systemctl", "enable", "--now", "myapp"], run.argv)
+        self.assertIn("skipped: starting myapp.service: /etc/myapp/app.env absent "
+                      "(config skipped)", run.stdout)
+        # No myapp.conf was written, so nginx starts on its stock config.
+        self.assertIn(["systemctl", "enable", "--now", "nginx"], run.argv)
+
+    def test_missing_tls_pair_records_nginx_start_skipped(self):
+        run = self.role_run(skip=("rpm",), probe={"rpm -q openssl": (1, "")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertIn(["systemctl", "enable", "nginx"], run.argv)
+        self.assertNotIn(["systemctl", "enable", "--now", "nginx"], run.argv)
+        self.assertIn("skipped: starting nginx: TLS pair absent (openssl not installed)",
+                      run.stdout)
+        self.assertIn(("services", "planted", "nginx enabled"), run.drifter._role_log)
+
+    def test_nginx_absent_records_nginx_skipped(self):
+        run = self.role_run(skip=("rpm",), probe={"rpm -q nginx": (1, "")})
+        self.assertEqual(run.code, 0, run.stdout)
+        self.assertFalse([cmd for cmd in run.argv if cmd[:2] == ["systemctl", "enable"]
+                          and cmd[-1] == "nginx"])
+        self.assertIn("skipped: nginx: nginx package absent (rpm skipped)", run.stdout)
