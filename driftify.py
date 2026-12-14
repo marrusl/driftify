@@ -2561,7 +2561,7 @@ THISISNOTAREALPRIVATEKEYDRIFTIFYEXAMPLEONLY
             self._append_managed_block(
                 "/etc/myapp/app.conf",
                 "fake-secrets-standard",
-                """github_pat = ghp_xxxxxxxxxxDRIFTIFYFAKExxxxxxxxxx""",
+                """github_pat = ghp_xxxxxxxxxxxxDRIFTIFYFAKExxxxxxxxxxxx""",
             )
             self._append_managed_block(
                 "/etc/profile.d/custom-env.sh",

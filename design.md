@@ -523,7 +523,7 @@ These are *fake* secrets that are designed to trigger inspectah's redaction patt
 | `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` | `/etc/myapp/app.conf` | AWS secret key | minimal |
 | `password = SuperSecret123!` | `/etc/myapp/database.yml` | Password field pattern | minimal |
 | `-----BEGIN RSA PRIVATE KEY-----\nMIIE...FAKE...` | `/etc/myapp/server.key` | PEM private key block | minimal |
-| `ghp_xxxxxxxxxxDRIFTIFYFAKExxxxxxxxxx` | `/etc/myapp/app.conf` | GitHub personal access token | standard |
+| `ghp_xxxxxxxxxxxxDRIFTIFYFAKExxxxxxxxxxxx` | `/etc/myapp/app.conf` | GitHub personal access token | standard |
 | `postgresql://dbuser:s3cret@db.internal:5432/myapp` | `/etc/myapp/database.yml` | Connection string with credentials | standard |
 | `REDIS_URL=redis://:p4ssw0rd@redis.internal:6379` | `/etc/profile.d/custom-env.sh` | Redis connection string | standard |
 | `mongodb://admin:m0ng0pass@mongo.internal:27017/admin` | `/etc/myapp/database.yml` | MongoDB connection string | kitchen-sink |
