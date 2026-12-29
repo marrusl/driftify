@@ -142,7 +142,7 @@ The installed packages are chosen to be small, fast to install, and useful for o
 | `systemctl mask bluetooth` (if present) | Masked service | standard |
 | Drop-in override `httpd.service.d/override.conf` (`TimeoutStartSec=600`, `LimitNOFILE=65535`) | systemd drop-in override for service tuning | standard |
 | Drop-in override `nginx.service.d/override.conf` (`LimitNOFILE=131072`, `ExecStartPost` hook) | systemd drop-in with post-start hook | kitchen-sink |
-| Enable generated timers (see Scheduled Tasks) | Timer enablement | standard |
+| Enable `myapp-report.timer` (see Scheduled Tasks) | Timer enablement | standard |
 | `systemctl enable node_exporter` | Monitoring service enablement (logging/monitoring) | standard |
 | Legacy SysVinit script at `/etc/init.d/legacy-app` | Legacy init script detection (legacy compat) | standard |
 | `systemctl enable xinetd` | Legacy service enablement (legacy compat) | kitchen-sink |
@@ -249,9 +249,9 @@ The unit-state rows above, from `tmp.mount` down, set a fixed end state, so the 
 
 | What driftify does | What inspectah should detect | Profile |
 |---|---|---|
-| Add cron job to `/etc/cron.d/backup-daily` | Cron job → timer conversion | minimal |
+| Add cron job to `/etc/cron.d/backup-daily` | Cron file carried as configuration, run by cron in the image | minimal |
 | Add script to `/etc/cron.daily/cleanup.sh` | Cron daily script | minimal |
-| Add per-user crontab for an app user | Per-user crontab (FIXME case) | standard |
+| Add per-user crontab for an app user | Per-user crontab carried into the image | standard |
 | Create a custom systemd timer + service pair | Existing local timer (COPY + enable) | standard |
 | Queue an `at` job | Pending at job (FIXME case) | standard |
 | Add cron job with `MAILTO` and env vars | Edge case: cron with env dependencies | kitchen-sink |

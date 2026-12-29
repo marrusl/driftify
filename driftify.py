@@ -2855,7 +2855,7 @@ domain=INTERNAL
         self._write_managed_text(
             "/etc/cron.d/backup-daily",
             "# Daily backup — driftify synthetic fixture\n"
-            "# inspectah should convert this to a systemd timer\n"
+            "# inspectah should carry this file, and cron runs it in the image\n"
             "0 2 * * * root /usr/local/bin/backup.sh"
             " >> /var/log/myapp/backup.log 2>&1\n",
         )
