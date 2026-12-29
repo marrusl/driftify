@@ -119,6 +119,39 @@ WEBAPP_REQUIREMENTS_FALLBACK = (
     "zipp==3.23.1\n"
 )
 
+# Marks every fake vendor credential, so a reader and a grep both see it.
+FAKE_MARK = "DRIFTIFYFAKE"
+
+
+def fake_vendor_tokens() -> dict:
+    """Fake vendor credentials in each vendor's published form, by key name.
+
+    Each is joined from parts at run time: GitHub's push protection can
+    block a push whose source holds a format-valid token. No key name here
+    is one a credential key list knows, so only the form can be what
+    inspectah matches.
+    """
+    def body(length: int) -> str:
+        return FAKE_MARK.ljust(length, "x")
+
+    # {"alg":"HS256"} and {"sub":"fake"}, as a JWT encodes them.
+    jwt_header, jwt_claims = "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJmYWtlIn0"
+    return {
+        "gitlab_pat": "-".join(["glpat", body(20)]),
+        "cluster_login": "~".join(["sha256", body(43)]),
+        "vault_auth": ".".join(["hvs", body(24)]),
+        "aws_session_id": "".join(["ASIA", FAKE_MARK, "0000"]),
+        "chat_bot": "-".join(["xoxb", "111", "222", body(24)]),
+        "chat_hook": "/".join(["https://hooks.slack.com", "services",
+                               "T0FAKE", "B0FAKE", body(24)]),
+        "artifact_repo": "".join(["AKCp", body(69)]),
+        "backup_identity": "-".join(["AGE", "SECRET", "KEY",
+                                     "1" + body(58).upper()]),
+        "web_session": ".".join([jwt_header, jwt_claims, body(43)]),
+        "upstream_header": " ".join(["Authorization:", "Bearer", body(32)]),
+    }
+
+
 # Section names as the ladder's "Skipping <name> section" lines print them.
 SECTION_SKIP_NAMES = {
     "rpm": "RPM", "users": "Users", "config": "Config", "network": "Network",
@@ -1229,7 +1262,7 @@ class Driftify:
         if "secrets" in active:
             sec = "Plant fake credentials in /etc/myapp/ (AWS, PEM"
             if self.needs_profile("standard"):
-                sec += ", GitHub token, Redis URL"
+                sec += ", GitHub token, other vendor tokens, Redis URL"
             if self.needs_profile("kitchen-sink"):
                 sec += ", MongoDB URL, .env"
             sec += ")"
@@ -2562,6 +2595,22 @@ THISISNOTAREALPRIVATEKEYDRIFTIFYEXAMPLEONLY
                 "/etc/myapp/app.conf",
                 "fake-secrets-standard",
                 """github_pat = ghp_xxxxxxxxxxxxDRIFTIFYFAKExxxxxxxxxxxx""",
+            )
+            tokens = fake_vendor_tokens()
+            self._write_managed_text(
+                "/etc/myapp/vendor-tokens.conf",
+                "# driftify: fake credentials, each in its vendor's form\n"
+                + "".join(f"{name} = {value}\n"
+                          for name, value in tokens.items())
+                + f"# old gitlab_pat = {tokens['gitlab_pat']}\n",
+            )
+            # Token-like values that are no credential, which a scan must
+            # carry unchanged.
+            self._write_managed_text(
+                "/etc/myapp/build-info.conf",
+                "# driftify: a digest and an identifier, no credentials\n"
+                f"artifact_sha256 = {'0123456789abcdef' * 4}\n"
+                "build_id = 6f1c2d3e-4a5b-4c6d-8e7f-0123456789ab\n",
             )
             self._append_managed_block(
                 "/etc/profile.d/custom-env.sh",

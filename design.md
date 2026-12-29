@@ -524,12 +524,14 @@ These are *fake* secrets that are designed to trigger inspectah's redaction patt
 | `password = SuperSecret123!` | `/etc/myapp/database.yml` | Password field pattern | minimal |
 | `-----BEGIN RSA PRIVATE KEY-----\nMIIE...FAKE...` | `/etc/myapp/server.key` | PEM private key block | minimal |
 | `ghp_xxxxxxxxxxxxDRIFTIFYFAKExxxxxxxxxxxx` | `/etc/myapp/app.conf` | GitHub personal access token | standard |
+| One fake each: GitLab, OpenShift, Vault, temporary AWS key ID, Slack bot token and webhook URL, Artifactory, age identity, JWT, `Bearer` header, and the GitLab one again in a comment | `/etc/myapp/vendor-tokens.conf` | Vendor credential recognized by its form, under a key no pattern knows | standard |
+| A SHA-256 hex digest and a UUID | `/etc/myapp/build-info.conf` | None: both must be carried unchanged | standard |
 | `postgresql://dbuser:s3cret@db.internal:5432/myapp` | `/etc/myapp/database.yml` | Connection string with credentials | standard |
 | `REDIS_URL=redis://:p4ssw0rd@redis.internal:6379` | `/etc/profile.d/custom-env.sh` | Redis connection string | standard |
 | `mongodb://admin:m0ng0pass@mongo.internal:27017/admin` | `/etc/myapp/database.yml` | MongoDB connection string | kitchen-sink |
 | Fake API token in a `.env` file | `/opt/myapp/.env` | Generic API_KEY/TOKEN pattern | kitchen-sink |
 
-All fake secrets contain the string `EXAMPLE`, `FAKE`, `DRIFTIFY`, or use the well-known AWS example key prefix, so there's no ambiguity that these are synthetic.
+All fake secrets contain the string `EXAMPLE`, `FAKE`, `DRIFTIFY`, or use the well-known AWS example key prefix, so there's no ambiguity that these are synthetic. The values in `vendor-tokens.conf` are joined from parts at run time (`fake_vendor_tokens`), because GitHub's push protection can block a push whose source holds a format-valid token.
 
 ## Script Structure
 

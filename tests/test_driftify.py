@@ -122,6 +122,68 @@ class TestProfileAndSkipLogic(DriftifyTestCase):
         self.assertEqual(d._total, 0)
 
 
+class TestVendorTokens(RedirectedFixtureTestCase):
+    """The fake vendor credentials and the look-alikes beside them."""
+
+    # Each form as its vendor publishes it, keyed by the name it is
+    # planted under.
+    FORMS = {
+        "gitlab_pat": r"glpat-[A-Za-z0-9_-]{20}",
+        "cluster_login": r"sha256~[A-Za-z0-9_-]{43}",
+        "vault_auth": r"hvs\.[A-Za-z0-9_-]{24,}",
+        "aws_session_id": r"ASIA[A-Z0-9]{16}",
+        "chat_bot": r"xoxb-\d+-\d+-[A-Za-z0-9]{24}",
+        "chat_hook":
+            r"https://hooks\.slack\.com/services/T\w+/B\w+/[A-Za-z0-9]{24}",
+        "artifact_repo": r"AKCp[A-Za-z0-9]{69}",
+        "backup_identity": r"AGE-SECRET-KEY-1[A-Z0-9]{58}",
+        "web_session": r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+",
+        "upstream_header": r"Authorization: Bearer [A-Za-z0-9]{32}",
+    }
+
+    def _planted(self, td, profile):
+        d, map_path = self._build_redirected_drifter(td, profile)
+        d.drift_secrets()
+        return (map_path("/etc/myapp/vendor-tokens.conf"),
+                map_path("/etc/myapp/build-info.conf"))
+
+    def test_standard_plants_every_form_and_minimal_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            tokens, _ = self._planted(td, "standard")
+            values = dict(
+                line.split(" = ", 1)
+                for line in tokens.read_text().splitlines()
+                if " = " in line and not line.startswith("#")
+            )
+            self.assertEqual(set(values), set(self.FORMS))
+            for name, form in self.FORMS.items():
+                self.assertRegex(values[name], f"^{form}$", name)
+            self.assertIn("\n# old gitlab_pat = glpat-", tokens.read_text())
+        with tempfile.TemporaryDirectory() as td:
+            tokens, benign = self._planted(td, "minimal")
+            self.assertFalse(tokens.exists())
+            self.assertFalse(benign.exists())
+
+    def test_every_planted_token_says_it_is_fake(self):
+        for name, value in driftify.fake_vendor_tokens().items():
+            self.assertIn("DRIFTIFYFAKE", value.upper(), name)
+
+    def test_the_look_alikes_are_a_hex_digest_and_a_uuid(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, benign = self._planted(td, "standard")
+            text = benign.read_text()
+        self.assertRegex(text, r"(?m)^artifact_sha256 = [0-9a-f]{64}$")
+        self.assertRegex(
+            text,
+            r"(?m)^build_id = [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+    def test_no_whole_token_is_in_the_source(self):
+        """A format-valid token in the source can block a push to GitHub."""
+        source = Path(driftify.__file__).read_text()
+        for name, value in driftify.fake_vendor_tokens().items():
+            self.assertNotIn(value, source, name)
+
+
 class TestStampFile(DriftifyTestCase):
     def test_stamp_round_trip(self):
         with tempfile.TemporaryDirectory() as td:
